@@ -86,6 +86,7 @@
       "firstName": "Alice",
       "lastName": "Test",
       "credentials": [{ "type": "password", "value": "alice-test-pw", "temporary": false }],
+      "realmRoles": ["default-roles-lore"],
       "groups": ["/employees"]
     },
     {
@@ -96,6 +97,7 @@
       "firstName": "Bob",
       "lastName": "Test",
       "credentials": [{ "type": "password", "value": "bob-test-pw", "temporary": false }],
+      "realmRoles": ["default-roles-lore"],
       "groups": ["/employees", "/security-team"]
     },
     {
@@ -106,6 +108,7 @@
       "firstName": "Lore",
       "lastName": "Admin",
       "credentials": [{ "type": "password", "value": "admin-test-pw", "temporary": false }],
+      "realmRoles": ["default-roles-lore"],
       "groups": ["/employees", "/lore-admins"]
     }
   ],

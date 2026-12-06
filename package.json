@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "description": "Lore 사내 지식 베이스 MCP 서버",
   "scripts": {
-    "dev": "tsx watch src/server.ts",
+    "dev": "tsx watch --env-file-if-exists=.env src/server.ts",
     "web:dev": "vite --config web/vite.config.ts",
     "web:build": "vite build --config web/vite.config.ts",
     "build": "tsc && npm run web:build",

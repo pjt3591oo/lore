@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link as RouterLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { Avatar, Badge, Box, Button, Card, Container, DropdownMenu, Flex, Heading, IconButton, Separator, TabNav, Text, TextField, Theme, Tooltip } from '@radix-ui/themes';
 import { ExitIcon, LockClosedIcon, MoonIcon, SunIcon } from '@radix-ui/react-icons';
-import { api, finishOAuth, getToken, setToken, startOAuth } from './api';
+import { ApiError, api, finishOAuth, getToken, logout, setToken, startOAuth } from './api';
 import { ErrorBox, Field } from './ui';
 import { Explore } from './pages/Explore';
 import { UnitDetail } from './pages/UnitDetail';
@@ -48,10 +48,15 @@ function Logo({ size = 'md' }: { size?: 'md' | 'lg' }) {
 function Login({ onLogin }: { onLogin: () => void }) {
   const [cfg, setCfg] = useState<{ oauth: { issuer: string; client_id: string } | null } | null>(null);
   const [pat, setPat] = useState('');
+  const [showPat, setShowPat] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<Error | null>(null);
   useEffect(() => {
     api('/config').then(setCfg, setErr);
   }, []);
+  const oauth = cfg?.oauth ?? null;
+  // OAuth가 켜져 있으면 회사 계정 로그인이 기본이다. 액세스 토큰은 OAuth를 못 쓰는 경우를 위한 보조 경로로 접어 둔다.
+  const patOpen = cfg !== null && (!oauth || showPat);
   return (
     <Flex className="login-bg" align="center" justify="center" p="4">
       <Card size="4" style={{ width: '100%', maxWidth: 420 }}>
@@ -62,45 +67,62 @@ function Login({ onLogin }: { onLogin: () => void }) {
               사내 지식 베이스. 사람은 여기서 보고 검토하고, 에이전트는 MCP로 같은 지식을 읽는다.
             </Text>
           </Box>
-          {cfg?.oauth && (
-            <>
-              <Button size="3" onClick={() => startOAuth(cfg.oauth!.issuer, cfg.oauth!.client_id).catch(setErr)}>
-                회사 계정으로 로그인
-              </Button>
-              <Flex align="center" gap="3">
-                <Separator size="4" />
-                <Text size="1" color="gray" style={{ whiteSpace: 'nowrap' }}>
-                  또는
-                </Text>
-                <Separator size="4" />
-              </Flex>
-            </>
+          {oauth && (
+            <Button
+              size="3"
+              loading={busy}
+              onClick={() => {
+                setBusy(true);
+                startOAuth(oauth.issuer, oauth.client_id).catch(e => {
+                  setBusy(false);
+                  setErr(new Error(`인증 서버(${oauth.issuer})에 연결하지 못했다. Keycloak이 떠 있는지 확인한다.`));
+                  console.error(e);
+                });
+              }}
+            >
+              회사 계정으로 로그인
+            </Button>
           )}
-          <form
-            onSubmit={async e => {
-              e.preventDefault();
-              setToken(pat.trim());
-              try {
-                await api('/me');
-                onLogin();
-              } catch (x) {
-                setErr(x as Error);
-              }
-            }}
-          >
-            <Flex direction="column" gap="3">
-              <Field label="개인 액세스 토큰">
-                <TextField.Root size="3" type="password" value={pat} onChange={e => setPat(e.target.value)} placeholder="lore_pat_…" autoComplete="off">
-                  <TextField.Slot>
-                    <LockClosedIcon />
-                  </TextField.Slot>
-                </TextField.Root>
-              </Field>
-              <Button size="3" variant={cfg?.oauth ? 'soft' : 'solid'} type="submit" disabled={!pat.trim()}>
-                토큰으로 로그인
+          {cfg && !oauth && (
+            <Text size="1" color="gray">
+              이 서버는 OAuth가 꺼져 있어 액세스 토큰만 받는다. 회사 계정 로그인을 쓰려면 서버를 LORE_OAUTH_ISSUER와 함께 띄운다.
+            </Text>
+          )}
+          {oauth && !showPat && (
+            <Flex justify="center">
+              <Button variant="ghost" color="gray" size="1" onClick={() => setShowPat(true)}>
+                액세스 토큰으로 로그인
               </Button>
             </Flex>
-          </form>
+          )}
+          {patOpen && (
+            <form
+              onSubmit={async e => {
+                e.preventDefault();
+                setToken(pat.trim());
+                try {
+                  await api('/me');
+                  onLogin();
+                } catch (x) {
+                  setErr(x instanceof ApiError && x.status === 401 ? new Error('토큰이 맞지 않거나 만료·회수됐다. 새로 발급받아 다시 넣는다.') : (x as Error));
+                }
+              }}
+            >
+              <Flex direction="column" gap="3">
+                {oauth && <Separator size="4" />}
+                <Field label="개인 액세스 토큰">
+                  <TextField.Root size="3" type="password" value={pat} onChange={e => setPat(e.target.value)} placeholder="lore_pat_…" autoComplete="off" autoFocus={!!oauth}>
+                    <TextField.Slot>
+                      <LockClosedIcon />
+                    </TextField.Slot>
+                  </TextField.Root>
+                </Field>
+                <Button size="3" variant={oauth ? 'soft' : 'solid'} type="submit" disabled={!pat.trim()}>
+                  토큰으로 로그인
+                </Button>
+              </Flex>
+            </form>
+          )}
           {err && <ErrorBox error={err} />}
         </Flex>
       </Card>
@@ -253,8 +275,9 @@ function App() {
         appearance={appearance}
         toggleAppearance={toggleAppearance}
         onLogout={() => {
-          setToken(null);
-          setMe(null);
+          logout(me.auth).then(redirected => {
+            if (!redirected) setMe(null);
+          });
         }}
       />
     );

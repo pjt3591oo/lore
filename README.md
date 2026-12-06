@@ -22,16 +22,53 @@
 
 ```powershell
 npm install
-docker compose up -d --build postgres
-ollama pull bge-m3
-npm run lore -- migrate
-npm run lore -- domain add hr --owner people-team --desc 인사
-npm run lore -- import examples/knowledge --owner people-team
-npm run web:build
-npm run dev
 ```
 
-`http://localhost:8787`에서 뷰 페이지를 연다. 로그인할 개인 액세스 토큰은 이렇게 만든다.
+```powershell
+docker compose up -d --build postgres
+```
+
+```powershell
+docker compose --profile oauth up -d keycloak
+```
+
+```powershell
+ollama pull bge-m3
+```
+
+```powershell
+Copy-Item .env.example .env
+```
+
+```powershell
+npm run lore -- migrate
+```
+
+```powershell
+npm run lore -- domain add hr --owner people-team --desc 인사
+```
+
+```powershell
+npm run lore -- import examples/knowledge --owner people-team
+```
+
+```powershell
+npm run web:build; npm run dev
+```
+
+`http://localhost:8787`(또는 `npm run web:dev`로 띄운 `http://localhost:5173`)에서 "회사 계정으로 로그인"을 누르면 Keycloak 로그인 화면으로 넘어간다. 테스트 계정은 `docker/keycloak/lore-realm.json`의 `admin`(관리자), `alice`, `bob`이다. 로그아웃하면 Keycloak 세션도 끝나서 다른 계정으로 다시 로그인할 수 있다.
+
+`examples/knowledge`는 형식을 보여 주는 가상의 사내 지식이다. 쓰는 도메인(hr, it, finance, finance/closing, engineering, security)을 먼저 만들어야 가져올 수 있다.
+
+### OAuth(Keycloak)
+
+`npm run dev`는 `.env`를 읽는다. `.env.example`을 복사하면 `LORE_OAUTH_ISSUER=http://localhost:18080/realms/lore`가 들어가 OAuth가 켜진다. 서버가 OAuth로 뜨면 뷰 페이지는 회사 계정 로그인을 기본으로 보여 주고, MCP 401 응답이 보호 리소스 메타데이터(`/.well-known/oauth-protected-resource/mcp`)를 가리킨다. Keycloak은 realm 파일을 처음 뜰 때만 가져온다. realm 파일을 고친 뒤에는 컨테이너를 지우고 다시 띄우거나 관리 콘솔(`http://localhost:18080`)에서 같은 값을 고친다.
+
+`docker/keycloak/lore-realm.json`의 사용자 alice, bob, admin과 `lore-test` 클라이언트는 테스트 전용이다. 운영 realm에서는 지우고, 사내 IdP를 Identity Provider로 붙여 로그인을 위임한다(그룹 정보는 IdP 그룹 매퍼로 `groups` 클레임에 싣는다).
+
+### 개인 액세스 토큰
+
+OAuth를 쓰기 어려운 클라이언트(예: 헤더만 넣을 수 있는 MCP 클라이언트)는 토큰을 쓴다. 뷰 페이지 설정 화면에서 발급하거나 관리 명령으로 발급한다. 로그인 화면에서는 "액세스 토큰으로 로그인"을 눌러 연다.
 
 ```powershell
 npm run lore -- user set <사용자> --groups employees,lore-admins
@@ -40,16 +77,6 @@ npm run lore -- user set <사용자> --groups employees,lore-admins
 ```powershell
 npm run lore -- token issue --user <사용자> --scopes read,propose
 ```
-
-`examples/knowledge`는 형식을 보여 주는 가상의 사내 지식이다. 쓰는 도메인(hr, it, finance, finance/closing, engineering, security)을 먼저 만들어야 가져올 수 있다.
-
-### OAuth(Keycloak)
-
-```powershell
-docker compose --profile oauth up -d keycloak
-```
-
-서버를 `LORE_OAUTH_ISSUER=http://localhost:18080/realms/lore`로 띄우면 뷰 페이지에 "회사 계정으로 로그인"이 생기고, MCP 401 응답이 보호 리소스 메타데이터(`/.well-known/oauth-protected-resource/mcp`)를 가리킨다. `docker/keycloak/lore-realm.json`의 사용자 alice, bob, admin과 `lore-test` 클라이언트는 테스트 전용이다. 운영 realm에서는 지우고, 사내 IdP를 Identity Provider로 붙여 로그인을 위임한다(그룹 정보는 IdP 그룹 매퍼로 `groups` 클레임에 싣는다).
 
 ### 서버 2대 + 로드밸런서
 

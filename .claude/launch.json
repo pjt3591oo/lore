@@ -4,12 +4,14 @@
     {
       "name": "lore",
       "runtimeExecutable": "npx",
-      "runtimeArgs": ["tsx", "src/server.ts"],
-      "env": {
-        "LORE_OAUTH_ISSUER": "http://localhost:18080/realms/lore",
-        "LORE_PUBLIC_URL": "http://localhost:8787"
-      },
+      "runtimeArgs": ["tsx", "--env-file-if-exists=.env", "src/server.ts"],
       "port": 8787
+    },
+    {
+      "name": "lore-web",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "web:dev"],
+      "port": 5173
     }
   ]
 }

@@ -73,6 +73,32 @@ export async function finishOAuth(): Promise<string> {
   if (!res.ok) throw new Error('토큰 교환 실패: ' + (await res.text()));
   const tok = await res.json();
   setToken(tok.access_token);
+  // 로그아웃 때 인가 서버에 넘겨 확인 화면 없이 세션을 끝낸다.
+  if (tok.id_token) sessionStorage.setItem('lore.id_token', tok.id_token);
   sessionStorage.removeItem('lore.pkce');
   return saved.back && saved.back !== '/oauth/callback' ? saved.back : '/';
+}
+
+/** OAuth로 로그인했으면 인가 서버 세션도 끝낸다. 그래야 다음 로그인에서 다른 계정을 고를 수 있다. */
+export async function logout(auth: string) {
+  setToken(null);
+  if (auth !== 'oauth') return false;
+  try {
+    const cfg = await api<{ oauth: { issuer: string; client_id: string } | null }>('/config');
+    if (!cfg.oauth) return false;
+    const meta = await (await fetch(`${cfg.oauth.issuer}/.well-known/openid-configuration`)).json();
+    if (!meta.end_session_endpoint) return false;
+    const u = new URL(meta.end_session_endpoint);
+    const idToken = sessionStorage.getItem('lore.id_token');
+    sessionStorage.removeItem('lore.id_token');
+    u.search = new URLSearchParams({
+      client_id: cfg.oauth.client_id,
+      post_logout_redirect_uri: `${location.origin}/`,
+      ...(idToken ? { id_token_hint: idToken } : {})
+    }).toString();
+    location.assign(u.toString());
+    return true;
+  } catch {
+    return false;
+  }
 }

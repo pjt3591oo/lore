@@ -1,0 +1,304 @@
+// 관리 명령. `npm run lore -- <명령>`
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { join, relative, dirname } from 'node:path';
+import { parse as parseYaml, stringify as toYaml } from 'yaml';
+import { closeDb, db, migrate } from './db.js';
+import { issueToken, listTokens, revokeToken, upsertPrincipal, PAT_TTL_DAYS, type Scope } from './core/tokens.js';
+import { connectionReport } from './core/usage.js';
+import { propose, decide } from './core/proposals.js';
+import { search, getUnit } from './core/units.js';
+import { drainJobs } from './core/jobs.js';
+import { enqueue } from './core/audit.js';
+import { stableJson } from './core/util.js';
+import { EXTRA_FIELDS, type Principal, type Unit } from './core/types.js';
+
+const SYSTEM: Principal = { user: 'lore-system', groups: [], scopes: ['read', 'propose'], auth: 'system' };
+
+const USAGE = `사용법: npm run lore -- <명령>
+  migrate                                         DB 스키마 적용
+  domain add <path> --owner <사용자|그룹> [--read g1,g2] [--desc 설명]
+  domain list
+  user set <이름> --groups g1,g2                  사용자 권한 그룹 지정
+  user list
+  token issue --user <u> [--label l] [--scopes read,propose]
+  token list | token revoke <id>
+  import <폴더> [--owner <기본 소유자>]          마크다운(frontmatter)과 스킬 폴더 가져오기
+  export <폴더>                                   단위마다 frontmatter 마크다운으로 내보내기
+  eval <평가세트.json> [--user <u>]                검색 품질 평가
+  reindex                                         모든 단위 임베딩 다시 만들기
+  jobs                                            대기 중인 작업 실행
+  report                                          클라이언트별 실측 결과`;
+
+function flag(args: string[], name: string): string | undefined {
+  const i = args.indexOf(`--${name}`);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+function fail(msg: string): never {
+  throw new Error(msg);
+}
+const csv = (s: string | undefined) => (s ? s.split(',').map(x => x.trim()).filter(Boolean) : undefined);
+
+function walk(dir: string): string[] {
+  const out: string[] = [];
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    if (statSync(p).isDirectory()) out.push(...walk(p));
+    else out.push(p);
+  }
+  return out;
+}
+
+/** 줄바꿈을 LF로 통일해 읽는다(Windows에서 만든 파일도 같은 내용으로 저장되도록). */
+function readText(f: string): string {
+  return readFileSync(f, 'utf8').replace(/\r\n/g, '\n');
+}
+
+function splitFrontmatter(text: string): { fm: Record<string, any>; body: string } {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
+  if (!m) return { fm: {}, body: text };
+  return { fm: (parseYaml(m[1]!) as Record<string, any>) ?? {}, body: m[2]!.trim() };
+}
+
+/** id가 없는 파일은 스킬·프롬프트 이름, 또는 같은 도메인·유형·제목으로 기존 단위를 찾는다. */
+async function findExisting(unit: Record<string, any>): Promise<Unit | undefined> {
+  const q =
+    unit.type === 'skill'
+      ? await db().query(`SELECT id FROM units WHERE type = 'skill' AND extra->>'skill_name' = $1`, [unit.skill_name])
+      : unit.type === 'prompt'
+        ? await db().query(`SELECT id FROM units WHERE type = 'prompt' AND extra->>'prompt_name' = $1`, [unit.prompt_name])
+        : await db().query(`SELECT id FROM units WHERE type = $1 AND domain = $2 AND title = $3 ORDER BY created_at LIMIT 1`, [unit.type, unit.domain, unit.title]);
+  return q.rows[0] ? getUnit(SYSTEM, q.rows[0].id) : undefined;
+}
+
+async function importDir(dir: string, defaultOwner?: string) {
+  const files = walk(dir);
+  const skillDirs = new Set(files.filter(f => f.endsWith('SKILL.md')).map(f => dirname(f)));
+  let created = 0;
+  let updated = 0;
+  let unchanged = 0;
+  const problems: string[] = [];
+  const today = new Date().toISOString().slice(0, 10);
+
+  const submit = async (unit: Record<string, any>, file: string) => {
+    try {
+      const sources = unit.sources?.length ? unit.sources : [{ title: '가져온 파일', url: `file:///${relative(dir, file).replace(/\\/g, '/')}`, checked_at: today }];
+      const existing = unit.id ? await getUnit(SYSTEM, unit.id) : await findExisting(unit);
+      const { id: _id, version: _v, ...fields } = unit;
+      if (existing) {
+        const same = Object.entries(fields).every(([k, v]) => v === undefined || stableJson(v) === stableJson((existing as any)[k]));
+        if (same) {
+          unchanged++;
+          return;
+        }
+      }
+      const r = existing
+        ? await propose(SYSTEM, { action: 'update', target_id: existing.id, base_version: existing.version, unit: fields, reason: `가져오기: ${relative(dir, file)}`, sources })
+        : await propose(SYSTEM, { action: 'create', unit: { ...fields, sources }, reason: `가져오기: ${relative(dir, file)}`, sources });
+      if (r.status === 'pending') await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import' });
+      if (r.checks.sensitive.length) problems.push(`${file}: 민감정보 패턴 ${r.checks.sensitive.map(s => s.pattern).join(', ')}`);
+      existing ? updated++ : created++;
+    } catch (e) {
+      problems.push(`${file}: ${(e as Error).message}`);
+    }
+  };
+
+  for (const sd of skillDirs) {
+    const skillMd = readText(join(sd, 'SKILL.md'));
+    const { fm } = splitFrontmatter(skillMd);
+    const meta = (fm.metadata ?? {}) as Record<string, any>;
+    const files = walk(sd).map(f => ({ path: relative(sd, f).replace(/\\/g, '/'), content: readText(f) }));
+    await submit(
+      {
+        id: meta.lore_id,
+        type: 'skill',
+        skill_name: fm.name,
+        title: meta.lore_title ?? fm.name,
+        summary: String(fm.description ?? '').slice(0, 200),
+        body: String(fm.description ?? ''),
+        domain: meta.lore_domain ?? fail(`${sd}: SKILL.md metadata.lore_domain이 필요하다`),
+        owner: meta.lore_owner ?? defaultOwner ?? fail(`${sd}: metadata.lore_owner가 필요하다`),
+        tags: typeof meta.lore_tags === 'string' ? meta.lore_tags.split(',').map((t: string) => t.trim()).filter(Boolean) : [],
+        files
+      },
+      join(sd, 'SKILL.md')
+    );
+  }
+  for (const f of files.filter(f => f.endsWith('.md') && ![...skillDirs].some(sd => f.startsWith(sd)))) {
+    const { fm, body } = splitFrontmatter(readText(f));
+    if (!fm.type) {
+      problems.push(`${f}: frontmatter에 type이 없어 건너뜀`);
+      continue;
+    }
+    const unit: Record<string, any> = { ...fm, body: fm.type === 'prompt' && !fm.body ? body : body };
+    if (unit.type === 'prompt' && !unit.template) unit.template = body;
+    unit.owner ??= defaultOwner;
+    for (const k of ['reviewed_at', 'valid_from', 'valid_until', 'decided_at', 'occurred_at']) if (unit[k] instanceof Date) unit[k] = unit[k].toISOString().slice(0, 10);
+    for (const s of unit.sources ?? []) if (s.checked_at instanceof Date) s.checked_at = s.checked_at.toISOString().slice(0, 10);
+    await submit(unit, f);
+  }
+  await drainJobs();
+  console.log(`가져오기: 신규 ${created}, 수정 ${updated}, 변경 없음 ${unchanged}, 문제 ${problems.length}`);
+  for (const p of problems) console.log('  - ' + p);
+}
+
+async function exportDir(dir: string) {
+  const rows = (await db().query(`SELECT id FROM units WHERE status <> 'draft' ORDER BY domain, id`)).rows;
+  for (const { id } of rows) {
+    const u = (await getUnit(SYSTEM, id)) as Unit;
+    const target = join(dir, ...u.domain.split('/'));
+    mkdirSync(target, { recursive: true });
+    if (u.type === 'skill') {
+      const sd = join(target, u.skill_name!);
+      for (const f of u.files ?? []) {
+        mkdirSync(dirname(join(sd, f.path)), { recursive: true });
+        let content = f.content;
+        if (f.path === 'SKILL.md') {
+          const { fm, body } = splitFrontmatter(content);
+          fm.metadata = { ...(fm.metadata ?? {}), lore_id: u.id, lore_domain: u.domain, lore_owner: u.owner, lore_title: u.title, lore_tags: u.tags.join(',') };
+          content = `---\n${toYaml(fm).trim()}\n---\n\n${body}\n`;
+        }
+        writeFileSync(join(sd, f.path), content, 'utf8');
+      }
+      continue;
+    }
+    const fm: Record<string, unknown> = {
+      id: u.id, type: u.type, title: u.title, summary: u.summary, domain: u.domain, tags: u.tags, status: u.status,
+      superseded_by: u.superseded_by ?? undefined, sources: u.sources, owner: u.owner, valid_from: u.valid_from ?? undefined,
+      valid_until: u.valid_until ?? undefined, reviewed_at: u.reviewed_at, review_interval_days: u.review_interval_days ?? undefined,
+      links: u.links.length ? u.links : undefined, version: u.version
+    };
+    for (const k of EXTRA_FIELDS[u.type]) if ((u as any)[k] !== undefined) fm[k] = (u as any)[k];
+    for (const k of Object.keys(fm)) if (fm[k] === undefined) delete fm[k];
+    writeFileSync(join(target, `${u.id}.md`), `---\n${toYaml(fm).trim()}\n---\n\n${u.body}\n`, 'utf8');
+  }
+  console.log(`내보내기: ${rows.length}개 → ${dir}`);
+}
+
+interface EvalCase {
+  question: string;
+  /** 정답 단위 id 또는 제목. 비우면 답이 없는 질문 */
+  expected: string[];
+}
+
+export async function runEval(cases: EvalCase[], p: Principal) {
+  let answerable = 0, top5 = 0, top1 = 0, noAnswer = 0, noAnswerClean = 0;
+  const misses: { question: string; expected: string[]; got: string[] }[] = [];
+  for (const c of cases) {
+    const r = await search(p, { query: c.question, limit: 5 });
+    const got = r.results.map(x => x.id);
+    const hit = (i: number) => !!r.results[i] && (c.expected.includes(r.results[i]!.id) || c.expected.includes(r.results[i]!.title));
+    if (c.expected.length === 0) {
+      noAnswer++;
+      if (got.length === 0) noAnswerClean++;
+      else misses.push({ question: c.question, expected: [], got: r.results.map(x => `${x.title} (${x.score})`) });
+      continue;
+    }
+    answerable++;
+    if (r.results.some((_, i) => hit(i))) top5++;
+    else misses.push({ question: c.question, expected: c.expected, got: r.results.map(x => x.title) });
+    if (hit(0)) top1++;
+  }
+  const res = {
+    cases: cases.length,
+    answerable,
+    top5_hit_rate: answerable ? top5 / answerable : 0,
+    top1_hit_rate: answerable ? top1 / answerable : 0,
+    no_answer: noAnswer,
+    no_answer_empty_rate: noAnswer ? noAnswerClean / noAnswer : 1,
+    pass: answerable > 0 && top5 / answerable >= 0.85 && top1 / answerable >= 0.6,
+    misses
+  };
+  return res;
+}
+
+async function main(argv: string[]) {
+  const [cmd, sub, ...rest] = argv;
+  const args = [sub ?? '', ...rest];
+  switch (cmd) {
+    case 'migrate':
+      console.log('적용:', (await migrate()).join(', ') || '(없음)');
+      return;
+    case 'domain':
+      await migrate();
+      if (sub === 'add') {
+        const path = rest[0] ?? fail('경로가 필요하다');
+        const owner = flag(rest, 'owner') ?? fail('--owner가 필요하다');
+        await db().query(
+          `INSERT INTO domains (path, owner, read_groups, description) VALUES ($1,$2,$3,$4)
+           ON CONFLICT (path) DO UPDATE SET owner = excluded.owner, read_groups = excluded.read_groups, description = excluded.description`,
+          [path, owner, csv(flag(rest, 'read')) ?? null, flag(rest, 'desc') ?? '']
+        );
+        console.log(`도메인: ${path} (소유자 ${owner})`);
+      } else console.table((await db().query('SELECT path, owner, read_groups, description FROM domains ORDER BY path')).rows);
+      return;
+    case 'user':
+      await migrate();
+      if (sub === 'set') {
+        const name = rest[0] ?? fail('이름이 필요하다');
+        await upsertPrincipal(name, csv(flag(rest, 'groups')) ?? []);
+        console.log(`사용자: ${name} 그룹 ${flag(rest, 'groups') ?? '(없음)'}`);
+      } else console.table((await db().query('SELECT name, groups FROM principals ORDER BY name')).rows);
+      return;
+    case 'token': {
+      await migrate();
+      if (sub === 'issue') {
+        const user = flag(args, 'user') ?? fail('--user가 필요하다');
+        const scopes = (csv(flag(args, 'scopes')) ?? ['read']) as Scope[];
+        for (const s of scopes) if (s !== 'read' && s !== 'propose') fail(`알 수 없는 권한 범위: ${s}`);
+        const t = await issueToken(user, flag(args, 'label') ?? 'default', scopes);
+        console.log(`발급: ${t.id} (사용자 ${user}, 범위 ${scopes.join(',')}, ${PAT_TTL_DAYS}일 뒤 ${t.expires_at.slice(0, 10)} 만료)`);
+        console.log('토큰은 지금 한 번만 표시된다:');
+        console.log(t.token);
+      } else if (sub === 'revoke') {
+        const id = rest[0] ?? fail('토큰 id가 필요하다');
+        console.log((await revokeToken(id)) ? `회수: ${id}` : `회수할 활성 토큰이 없다: ${id}`);
+      } else console.table((await listTokens()).map(t => ({ id: t.id, user: t.user, label: t.label, scopes: t.scopes.join(','), state: t.state, expires: new Date(t.expires_at).toISOString().slice(0, 10) })));
+      return;
+    }
+    case 'import':
+      await migrate();
+      await importDir(sub || fail('폴더가 필요하다'), flag(rest, 'owner'));
+      return;
+    case 'export':
+      await exportDir(sub || fail('폴더가 필요하다'));
+      return;
+    case 'eval': {
+      const file = sub || fail('평가 세트 파일이 필요하다');
+      if (!existsSync(file)) fail(`없음: ${file}`);
+      const cases = JSON.parse(readFileSync(file, 'utf8')) as EvalCase[];
+      const user = flag(rest, 'user');
+      const p: Principal = user
+        ? { user, groups: (await db().query('SELECT groups FROM principals WHERE name = $1', [user])).rows[0]?.groups ?? [], scopes: ['read'], auth: 'pat' }
+        : SYSTEM;
+      const r = await runEval(cases, p);
+      console.log(JSON.stringify({ ...r, misses: r.misses.slice(0, 20) }, null, 2));
+      console.log(r.pass ? '통과' : '미달 (기준: 상위 5개 85% 이상, 1위 60% 이상)');
+      if (!r.pass) process.exitCode = 2;
+      return;
+    }
+    case 'reindex': {
+      const ids = (await db().query('SELECT id FROM units')).rows;
+      for (const { id } of ids) await enqueue(null, 'embed', { unit_id: id });
+      console.log(`임베딩 작업 ${ids.length}개 등록, 실행 ${await drainJobs()}개`);
+      return;
+    }
+    case 'jobs':
+      console.log(`실행 ${await drainJobs()}개`);
+      return;
+    case 'report': {
+      const r = await connectionReport();
+      console.table(r.clients.map(c => ({ ...c, protocol_versions: c.protocol_versions.join(', '), extensions: c.extensions.join(', ') || '-', auth: c.auth.join(','), methods: c.methods.join(', ') })));
+      if (r.unauthorized) console.log(`인증 실패 요청 ${r.unauthorized}건`);
+      return;
+    }
+    default:
+      console.log(USAGE);
+  }
+}
+
+main(process.argv.slice(2))
+  .catch(e => {
+    console.error((e as Error).message);
+    process.exitCode = 1;
+  })
+  .finally(() => closeDb());

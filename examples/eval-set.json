@@ -1,0 +1,172 @@
+[
+  {
+    "question": "연차는 1년에 며칠 나와?",
+    "expected": [
+      "연차 휴가 일수 기준"
+    ]
+  },
+  {
+    "question": "입사 첫해 휴가 일수",
+    "expected": [
+      "연차 휴가 일수 기준"
+    ]
+  },
+  {
+    "question": "휴가 쓰려면 언제까지 신청해야 해?",
+    "expected": [
+      "연차 휴가 신청 절차"
+    ]
+  },
+  {
+    "question": "병가 당일 신청 가능한가요",
+    "expected": [
+      "연차 휴가 신청 절차"
+    ]
+  },
+  {
+    "question": "육아휴직 최대 기간",
+    "expected": [
+      "육아휴직 사용 규칙"
+    ]
+  },
+  {
+    "question": "OOO가 무슨 뜻이야",
+    "expected": [
+      "OOO(부재) 표기"
+    ]
+  },
+  {
+    "question": "부재중 표시 방법",
+    "expected": [
+      "OOO(부재) 표기"
+    ]
+  },
+  {
+    "question": "재택할 때 사내망 접속하는 법",
+    "expected": [
+      "사내 VPN 접속 방법"
+    ]
+  },
+  {
+    "question": "해외에서 VPN 연결",
+    "expected": [
+      "사내 VPN 접속 방법"
+    ]
+  },
+  {
+    "question": "비밀번호 몇 자 이상이어야 해",
+    "expected": [
+      "계정 비밀번호 정책"
+    ]
+  },
+  {
+    "question": "계정이 잠겼어요 몇 번 틀리면 잠기나",
+    "expected": [
+      "계정 비밀번호 정책"
+    ]
+  },
+  {
+    "question": "개발자 노트북 사양",
+    "expected": [
+      "업무용 노트북 지급 기준"
+    ]
+  },
+  {
+    "question": "노트북 고장나면 어떻게 해",
+    "expected": [
+      "업무용 노트북 지급 기준"
+    ]
+  },
+  {
+    "question": "법인카드 영수증 정산 마감일",
+    "expected": [
+      "법인카드 경비 정산 절차"
+    ]
+  },
+  {
+    "question": "택시비 영수증 없이 정산 가능?",
+    "expected": [
+      "법인카드 경비 정산 절차"
+    ]
+  },
+  {
+    "question": "야근하면 저녁 얼마까지 먹을 수 있어",
+    "expected": [
+      "야근 식대 지원 기준"
+    ]
+  },
+  {
+    "question": "월말 결산 마감 일정",
+    "expected": [
+      "월 결산 일정"
+    ]
+  },
+  {
+    "question": "운영 배포는 어떻게 해",
+    "expected": [
+      "운영 환경 배포 절차"
+    ]
+  },
+  {
+    "question": "카나리 배포 기준 오류율",
+    "expected": [
+      "운영 환경 배포 절차"
+    ]
+  },
+  {
+    "question": "연말에 배포해도 돼?",
+    "expected": [
+      "연말 배포 동결 결정"
+    ]
+  },
+  {
+    "question": "결제 API 장애 원인",
+    "expected": [
+      "2026년 3월 결제 API 장애"
+    ]
+  },
+  {
+    "question": "RFC가 뭐야",
+    "expected": [
+      "RFC 문서"
+    ]
+  },
+  {
+    "question": "장애 보고서 양식",
+    "expected": [
+      "장애 보고서 초안 작성"
+    ]
+  },
+  {
+    "question": "릴리스 노트 쓰는 방법",
+    "expected": [
+      "릴리스 노트 작성 스킬"
+    ]
+  },
+  {
+    "question": "고객 개인정보를 외부 메일로 보내도 되나",
+    "expected": [
+      "데이터 등급 분류 규칙"
+    ]
+  },
+  {
+    "question": "주차권 지원 기준",
+    "expected": []
+  },
+  {
+    "question": "사내 동호회 지원금",
+    "expected": []
+  },
+  {
+    "question": "회의실 예약 방법",
+    "expected": []
+  },
+  {
+    "question": "명함 신청은 어디서",
+    "expected": []
+  },
+  {
+    "question": "건강검진 병원 목록",
+    "expected": []
+  }
+]

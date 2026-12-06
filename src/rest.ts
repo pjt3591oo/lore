@@ -1,0 +1,241 @@
+// 뷰 페이지용 REST API. MCP 도구와 같은 코어 함수를 불러 결과가 같다.
+import { Hono, type Context } from 'hono';
+import * as z from 'zod/v4';
+import { db } from './db.js';
+import { config } from './config.js';
+import { authenticate, oauthEnabled } from './auth.js';
+import { catalog, getUnit, read, search } from './core/units.js';
+import { canReview, decide, getProposal, listProposals, propose, unitHistory } from './core/proposals.js';
+import { publishedPrompts, publishedSkills, skillZip } from './core/skills.js';
+import { connectionReport, usageSummary } from './core/usage.js';
+import { isAdmin, loadDomains, effectiveReadGroups, ownsDomain } from './core/access.js';
+import { issueToken, listTokens, revokeToken, upsertPrincipal } from './core/tokens.js';
+import { actorOf, audit } from './core/audit.js';
+import { proposeInputSchema, unitPatchSchema } from './core/schema.js';
+import { LoreError, UNIT_TYPES, type Principal } from './core/types.js';
+
+type Env = { Variables: { principal: Principal } };
+
+const STATUS: Record<string, number> = { not_found: 404, invalid_argument: 400, too_many_ids: 400, conflict: 409, rate_limited: 429, forbidden: 403, unauthorized: 401 };
+
+export function restApi(): Hono<Env> {
+  const api = new Hono<Env>();
+
+  api.onError((e, c) => {
+    if (e instanceof LoreError) return c.json({ error: e.toJSON() }, STATUS[e.code] as any);
+    if (e instanceof z.ZodError) return c.json({ error: { code: 'invalid_argument', message: e.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; '), hint: '' } }, 400);
+    console.error('[api]', e);
+    return c.json({ error: { code: 'internal', message: 'internal error', hint: '' } }, 500);
+  });
+
+  // 로그인 전에도 필요한 공개 설정
+  api.get('/config', c =>
+    c.json({
+      oauth: oauthEnabled() ? { issuer: config.oauth.issuer, client_id: config.oauth.webClientId } : null,
+      mcp_url: `${config.publicUrl}/mcp`
+    })
+  );
+
+  api.use('*', async (c, next) => {
+    const p = await authenticate(c.req.header('authorization'));
+    if (!p) throw new LoreError('unauthorized', '로그인이 필요하다.', '');
+    c.set('principal', { ...p, client: undefined });
+    await next();
+  });
+
+  const P = (c: Context<Env>) => c.get('principal');
+  const requireAdmin = (p: Principal) => {
+    if (!isAdmin(p)) throw new LoreError('forbidden', '관리자만 할 수 있다.', '');
+  };
+
+  api.get('/me', c => c.json({ ...P(c), admin: isAdmin(P(c)) }));
+
+  // ── 탐색 ──
+  api.get('/catalog', async c => {
+    const type = c.req.query('type');
+    return c.json(await catalog(P(c), { domain: c.req.query('domain') || undefined, type: type ? z.enum(UNIT_TYPES).parse(type) : undefined, cursor: c.req.query('cursor') || undefined }));
+  });
+
+  api.get('/search', async c => {
+    const q = c.req.query();
+    return c.json(
+      await search(P(c), {
+        query: q.query ?? '',
+        type: q.type ? z.enum(UNIT_TYPES).parse(q.type) : undefined,
+        domain: q.domain || undefined,
+        include_inactive: q.include_inactive === 'true',
+        limit: q.limit ? Number(q.limit) : undefined,
+        cursor: q.cursor || undefined
+      })
+    );
+  });
+
+  // ── 단위 상세 ──
+  api.get('/units/:id', async c => {
+    const version = c.req.query('version');
+    const r = await read(P(c), { ids: [c.req.param('id')], include_links: true, version: version ? Number(version) : undefined });
+    if (!r.units.length) throw new LoreError('not_found', '단위를 찾을 수 없다.', '');
+    const id = c.req.param('id');
+    const reads = (
+      await db().query(
+        `SELECT at, user_name, client, tool FROM tool_calls WHERE $1 = ANY(unit_ids) ORDER BY at DESC LIMIT 50`,
+        [id]
+      )
+    ).rows;
+    const domains = await loadDomains();
+    return c.json({ ...r.units[0], reads, can_edit: ownsDomain(P(c), domains, r.units[0]!.unit.domain) });
+  });
+
+  api.get('/units/:id/history', async c => {
+    const h = await unitHistory(P(c), c.req.param('id'));
+    if (!h) throw new LoreError('not_found', '단위를 찾을 수 없다.', '');
+    return c.json(h);
+  });
+
+  /** 사람이 직접 고친 내용도 제안 → 검토 → 반영 흐름과 같은 이력·감사 로그를 거친다. 도메인 소유자면 바로 승인한다. */
+  api.post('/units/:id/edit', async c => {
+    const p = P(c);
+    const body = z.object({ unit: unitPatchSchema, reason: z.string().min(1), base_version: z.number().int(), sources: proposeInputSchema.shape.sources }).parse(await c.req.json());
+    const cur = await getUnit(p, c.req.param('id'));
+    if (!cur) throw new LoreError('not_found', '단위를 찾을 수 없다.', '');
+    const r = await propose({ ...p, scopes: [...new Set([...p.scopes, 'propose' as const])] }, {
+      action: 'update',
+      target_id: cur.id,
+      unit: body.unit,
+      reason: body.reason,
+      base_version: body.base_version,
+      sources: body.sources?.length ? body.sources : cur.sources
+    });
+    if (r.status === 'pending' && ownsDomain(p, await loadDomains(), cur.domain) && !r.checks.security_review_required) {
+      const d = await decide(p, r.proposal_id, { decision: 'approve', note: '뷰 페이지에서 소유자가 직접 수정' });
+      return c.json({ ...r, status: d.status, result_version: d.result_version });
+    }
+    return c.json(r);
+  });
+
+  // ── 검토 큐 ──
+  api.get('/proposals', async c => c.json(await listProposals(P(c), { status: c.req.query('status') || undefined })));
+
+  api.post('/proposals', async c => {
+    const p = P(c);
+    return c.json(await propose({ ...p, scopes: [...new Set([...p.scopes, 'propose' as const])] }, proposeInputSchema.parse(await c.req.json())));
+  });
+
+  api.get('/proposals/:id', async c => {
+    const p = P(c);
+    const pr = await getProposal(p, c.req.param('id'));
+    if (!pr) throw new LoreError('not_found', '제안을 찾을 수 없다.', '');
+    const current = pr.target_id ? await getUnit(p, pr.target_id, pr.action === 'update' ? pr.base_version ?? undefined : undefined) : null;
+    const after = pr.action === 'deprecate' ? { ...current, status: 'deprecated' } : { ...(current ?? {}), ...(pr.unit ?? {}) };
+    const domains = await loadDomains();
+    return c.json({ proposal: pr, before: current ?? null, after, can_review: pr.status === 'pending' && canReview(p, domains, pr) });
+  });
+
+  api.post('/proposals/:id/decision', async c => {
+    const body = z
+      .object({ decision: z.enum(['approve', 'approve_with_edits', 'reject']), note: z.string().optional(), edits: unitPatchSchema.optional() })
+      .parse(await c.req.json());
+    return c.json(await decide(P(c), c.req.param('id'), body));
+  });
+
+  // ── 스킬과 프롬프트 ──
+  api.get('/skills', async c => {
+    const p = P(c);
+    const [skills, prompts] = await Promise.all([publishedSkills(p), publishedPrompts(p)]);
+    const ids = [...skills, ...prompts].map(s => s.id);
+    const stats = (
+      await db().query(
+        `SELECT uid AS id, count(*)::int calls, array_agg(DISTINCT coalesce(client,'(unknown)')) clients
+           FROM tool_calls, unnest(unit_ids) uid WHERE uid = ANY($1) AND tool IN ('lore_skill_get','lore_prompt_get','prompts/get') GROUP BY uid`,
+        [ids]
+      )
+    ).rows;
+    const st = new Map(stats.map(s => [s.id, s]));
+    const versions = (await db().query(`SELECT unit_id, version, created_at FROM unit_versions WHERE unit_id = ANY($1) ORDER BY version DESC`, [ids])).rows;
+    const vs = (id: string) => versions.filter(v => v.unit_id === id).map(v => ({ version: v.version, at: v.created_at }));
+    return c.json({
+      skills: skills.map(s => ({ id: s.id, name: s.extra.skill_name, title: s.title, summary: s.summary, version: s.version, domain: s.domain, files: s.extra.files.map(f => f.path), has_scripts: s.extra.files.some(f => f.path.startsWith('scripts/')), calls: st.get(s.id)?.calls ?? 0, clients: st.get(s.id)?.clients ?? [], versions: vs(s.id) })),
+      prompts: prompts.map(s => ({ id: s.id, name: s.extra.prompt_name, title: s.title, summary: s.summary, version: s.version, arguments: s.extra.arguments ?? [], calls: st.get(s.id)?.calls ?? 0, clients: st.get(s.id)?.clients ?? [], versions: vs(s.id) }))
+    });
+  });
+
+  api.get('/skills/:name/download', async c => {
+    const zip = await skillZip(P(c), c.req.param('name'));
+    return new Response(zip as BodyInit, {
+      headers: { 'content-type': 'application/zip', 'content-disposition': `attachment; filename="${c.req.param('name')}.zip"` }
+    });
+  });
+
+  // ── 사용 로그 ──
+  api.get('/usage', async c => c.json(await usageSummary(P(c), Number(c.req.query('days') ?? 30))));
+  api.get('/connections', async c => c.json(await connectionReport()));
+
+  // ── 설정 ──
+  api.get('/domains', async c => {
+    const domains = await loadDomains();
+    const eff = effectiveReadGroups(domains);
+    return c.json(domains.map(d => ({ ...d, effective_read_groups: eff.get(d.path) })));
+  });
+
+  api.post('/domains', async c => {
+    const p = P(c);
+    const b = z
+      .object({ path: z.string().regex(/^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/), owner: z.string().min(1), read_groups: z.array(z.string()).nullable().optional(), description: z.string().optional() })
+      .parse(await c.req.json());
+    const domains = await loadDomains();
+    const parent = b.path.includes('/') ? b.path.slice(0, b.path.lastIndexOf('/')) : null;
+    if (parent && !domains.some(d => d.path === parent)) throw new LoreError('invalid_argument', `상위 도메인이 없다: ${parent}`, '');
+    // 최상위 도메인은 관리자가, 하위 도메인은 상위 도메인 소유자도 만들 수 있다
+    if (!(isAdmin(p) || (parent && ownsDomain(p, domains, parent)))) throw new LoreError('forbidden', '도메인을 만들 권한이 없다.', '');
+    await db().query(
+      `INSERT INTO domains (path, owner, read_groups, description) VALUES ($1,$2,$3,$4)
+       ON CONFLICT (path) DO UPDATE SET owner = excluded.owner, read_groups = excluded.read_groups, description = excluded.description`,
+      [b.path, b.owner, b.read_groups ?? null, b.description ?? '']
+    );
+    await audit(null, actorOf(p), 'domain_upsert', b.path, b);
+    return c.json({ ok: true });
+  });
+
+  api.get('/principals', async c => {
+    requireAdmin(P(c));
+    return c.json((await db().query('SELECT name, groups, created_at FROM principals ORDER BY name')).rows);
+  });
+
+  api.put('/principals/:name', async c => {
+    const p = P(c);
+    requireAdmin(p);
+    const b = z.object({ groups: z.array(z.string()) }).parse(await c.req.json());
+    await upsertPrincipal(c.req.param('name'), b.groups);
+    await audit(null, actorOf(p), 'principal_groups', c.req.param('name'), b);
+    return c.json({ ok: true });
+  });
+
+  api.get('/tokens', async c => {
+    const p = P(c);
+    return c.json(await listTokens(isAdmin(p) && c.req.query('all') === 'true' ? undefined : p.user));
+  });
+
+  api.post('/tokens', async c => {
+    const p = P(c);
+    const b = z.object({ label: z.string().min(1), scopes: z.array(z.enum(['read', 'propose'])).min(1), user: z.string().optional() }).parse(await c.req.json());
+    const user = b.user && b.user !== p.user ? (requireAdmin(p), b.user) : p.user;
+    const t = await issueToken(user, b.label, b.scopes);
+    await audit(null, actorOf(p), 'token_issue', t.id, { user, scopes: b.scopes });
+    return c.json(t);
+  });
+
+  api.delete('/tokens/:id', async c => {
+    const p = P(c);
+    const ok = await revokeToken(c.req.param('id'), isAdmin(p) ? undefined : p.user);
+    if (!ok) throw new LoreError('not_found', '회수할 토큰이 없다.', '');
+    await audit(null, actorOf(p), 'token_revoke', c.req.param('id'));
+    return c.json({ ok: true });
+  });
+
+  api.get('/audit', async c => {
+    requireAdmin(P(c));
+    return c.json((await db().query('SELECT * FROM audit_log ORDER BY id DESC LIMIT 200')).rows);
+  });
+
+  return api;
+}

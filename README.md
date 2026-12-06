@@ -1,0 +1,138 @@
+# Lore
+
+사내 지식을 에이전트가 단독으로 이해할 수 있는 단위로 저장하고, 원격 MCP 서버 하나로 Claude, Codex, Antigravity에 제공하는 지식 베이스. 사람은 같은 저장소를 뷰 페이지로 보고 검토한다. 설계 문서는 [docs/design.md](docs/design.md)이고, 설계를 바꿀 때는 이 파일을 함께 고친다.
+
+## 구성
+
+| 구성 요소 | 위치 | 내용 |
+| --- | --- | --- |
+| MCP 서버 | `src/mcp.ts` | `/mcp` Streamable HTTP. 도구 7개, MCP prompts, Skills 확장. 2026-07-28과 2025-11-25 요청을 함께 받는다 |
+| 코어 서비스 | `src/core/` | 목록·검색·본문, 제안·검사·검토·반영, 스킬·프롬프트, 권한, 사용 로그, 작업 큐 |
+| REST API | `src/rest.ts` | `/api`. 뷰 페이지가 쓰고, MCP 도구와 같은 코어 함수를 부른다 |
+| 뷰 페이지 | `web/` | React SPA. 탐색, 단위 상세, 검토 큐, 스킬과 프롬프트, 사용 로그, 설정. 디자인 시스템은 Radix Themes([규칙](docs/design.md#디자인-시스템)) |
+| 인증 | `src/auth.ts` | OAuth 액세스 토큰(Keycloak 발급 JWT) 또는 개인 액세스 토큰 |
+| DB | `migrations/` | PostgreSQL 18 + pgvector(벡터 검색) + pg_bigm 1.2(한국어 2-gram 키워드 색인) |
+| 임베딩 | `src/core/embed.ts` | Ollama 호환 `/api/embed`, 기본 BGE-M3(1024차원). 사내 지식이 외부 API로 나가지 않는다 |
+
+검색은 키워드(pg_bigm)와 벡터(pgvector) 결과를 순위로 결합(RRF)한다. 임베딩 서버가 없으면 키워드 검색만 한다.
+
+## 빠른 시작(로컬)
+
+필요한 것: Node.js 20 이상, Docker, Ollama.
+
+```powershell
+npm install
+docker compose up -d --build postgres
+ollama pull bge-m3
+npm run lore -- migrate
+npm run lore -- domain add hr --owner people-team --desc 인사
+npm run lore -- import examples/knowledge --owner people-team
+npm run web:build
+npm run dev
+```
+
+`http://localhost:8787`에서 뷰 페이지를 연다. 로그인할 개인 액세스 토큰은 이렇게 만든다.
+
+```powershell
+npm run lore -- user set <사용자> --groups employees,lore-admins
+```
+
+```powershell
+npm run lore -- token issue --user <사용자> --scopes read,propose
+```
+
+`examples/knowledge`는 형식을 보여 주는 가상의 사내 지식이다. 쓰는 도메인(hr, it, finance, finance/closing, engineering, security)을 먼저 만들어야 가져올 수 있다.
+
+### OAuth(Keycloak)
+
+```powershell
+docker compose --profile oauth up -d keycloak
+```
+
+서버를 `LORE_OAUTH_ISSUER=http://localhost:18080/realms/lore`로 띄우면 뷰 페이지에 "회사 계정으로 로그인"이 생기고, MCP 401 응답이 보호 리소스 메타데이터(`/.well-known/oauth-protected-resource/mcp`)를 가리킨다. `docker/keycloak/lore-realm.json`의 사용자 alice, bob, admin과 `lore-test` 클라이언트는 테스트 전용이다. 운영 realm에서는 지우고, 사내 IdP를 Identity Provider로 붙여 로그인을 위임한다(그룹 정보는 IdP 그룹 매퍼로 `groups` 클레임에 싣는다).
+
+### 서버 2대 + 로드밸런서
+
+```powershell
+docker compose --profile app up -d --build
+```
+
+`http://localhost:8080`의 nginx가 앱 컨테이너 2대에 요청을 나눈다. 프로토콜이 무상태라 세션 공유가 필요 없다.
+
+## 환경 변수
+
+| 이름 | 기본값 | 설명 |
+| --- | --- | --- |
+| `DATABASE_URL` | `postgres://lore:lore@localhost:55432/lore` | PostgreSQL |
+| `LORE_PORT`, `LORE_HOST` | `8787`, `0.0.0.0` | 수신 주소 |
+| `LORE_PUBLIC_URL` | `http://localhost:8787` | 외부에서 보이는 주소. 검토 화면 URL과 OAuth 메타데이터에 쓴다 |
+| `LORE_EMBED_URL`, `LORE_EMBED_MODEL` | `http://localhost:11434`, `bge-m3` | 임베딩 서버. `none`이면 키워드 검색만 |
+| `LORE_MIN_VECTOR_SIM` | `0.5` | 벡터 검색 결과로 인정할 최소 코사인 유사도 |
+| `LORE_OAUTH_ISSUER` | (없음) | 인가 서버 issuer. 비우면 개인 액세스 토큰만 받는다 |
+| `LORE_OAUTH_AUDIENCE`, `LORE_OAUTH_GROUPS_CLAIM` | `lore`, `groups` | JWT 검증 기준 |
+| `LORE_LAUNCH_DATE` | 서버 시작일 | 운영 시작일. 이 날부터 28일 동안은 모든 제안을 사람이 검토한다 |
+| `LORE_ADMIN_GROUP`, `LORE_SECURITY_GROUP` | `lore-admins`, `security-reviewers` | 관리자, 스킬 scripts/ 보안 검토 그룹 |
+| `LORE_IP_ALLOWLIST` | (없음) | 허용할 클라이언트 CIDR(쉼표). Claude 웹 연결 시 Anthropic IP 대역을 넣는다 |
+| `LORE_TRUST_PROXY` | (없음) | `1`이면 `X-Forwarded-For`로 클라이언트 IP를 판단한다 |
+| `LORE_ALLOWED_HOSTS` | (없음) | 허용 Host 헤더(쉼표) |
+
+## 관리 명령
+
+`npm run lore -- <명령>`
+
+| 명령 | 하는 일 |
+| --- | --- |
+| `migrate` | DB 스키마 적용 |
+| `domain add <경로> --owner <사용자·그룹> [--read g1,g2] [--desc 설명]` | 도메인 생성·수정. `--read`를 비우면 상위 권한 상속 |
+| `user set <이름> --groups g1,g2` | 개인 액세스 토큰 사용자의 권한 그룹 지정 |
+| `token issue --user <u> [--scopes read,propose]` / `token list` / `token revoke <id>` | 90일짜리 개인 액세스 토큰 |
+| `import <폴더> [--owner <기본 소유자>]` | frontmatter 마크다운과 스킬 폴더(SKILL.md) 가져오기. 같은 단위는 갱신한다 |
+| `export <폴더>` | 단위마다 frontmatter 마크다운으로 내보내기(백업, 이식) |
+| `eval <평가세트.json>` | 검색 품질 평가. 상위 5개 85%, 1위 60% 미만이면 실패 |
+| `reindex` / `jobs` | 임베딩 다시 만들기 / 대기 작업 실행 |
+| `report` | 클라이언트별 프로토콜 개정판, server/discover, 선언한 확장 |
+
+## 클라이언트 연결
+
+뷰 페이지의 설정 화면에도 같은 안내가 있다. OAuth가 켜져 있으면 헤더 없이 URL만 넣고 처음 연결할 때 로그인한다.
+
+```powershell
+claude mcp add --transport http lore http://<host>:8787/mcp --header "Authorization: Bearer <토큰>"
+```
+
+Codex `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.lore]
+url = "http://<host>:8787/mcp"
+bearer_token_env_var = "LORE_TOKEN"
+```
+
+Antigravity `mcp_config.json`:
+
+```json
+{ "mcpServers": { "lore": { "serverUrl": "http://<host>:8787/mcp", "headers": { "Authorization": "Bearer <토큰>" } } } }
+```
+
+## 테스트
+
+```powershell
+npm test
+```
+
+```powershell
+npm run test:oauth
+```
+
+`npm test`는 `lore_test` DB와 실제 서버로 0~3단계와 5단계 완료 기준을 확인한다(Postgres와 Ollama 필요). `npm run test:oauth`는 Keycloak이 떠 있어야 한다.
+
+## 단계별 상태
+
+| 단계 | 완료 기준 | 상태 |
+| --- | --- | --- |
+| 0. 실측 | 세 도구가 사내망에서 연결되고 개정판·확장을 기록 | 서버와 기록은 완료. 실제 Claude Code, Codex, Antigravity 연결은 사용자 PC에서 확인 필요 |
+| 1. 읽기 코어 | 평가 세트 통과, 권한 없는 단위가 안 보임 | 샘플 30문항 상위 5개 100%, 1위 100%. 실제 질문 50개 평가 세트는 도메인 소유자가 만들어야 함 |
+| 2. 쓰기와 검토 | 에이전트 제안이 승인되어 새 버전으로 검색, 모든 변경이 감사 로그에 | 완료(테스트) |
+| 3. 스킬과 프롬프트 | 세 도구가 tools로 스킬을 읽고, Claude Code가 Skills 확장으로 같은 스킬을 받음 | tools 경로와 Skills 확장 응답은 완료. Claude Code 실연결 확인 필요 |
+| 4. OAuth | 세 도구가 OAuth로 로그인, 그룹이 다른 두 사용자의 결과가 다름 | Keycloak 연동, 그룹 권한, DCR 완료(테스트). 사내 IdP 위임과 세 도구 실로그인 확인 필요 |
+| 5. 운영 화면과 공개 연결 | Claude 웹·모바일 커넥터 연결, 결과 0건 검색어가 사용 로그에 보임 | 화면, 자동 승인, IP 허용 목록 완료. 공개 엔드포인트 배포와 Anthropic IP 대역 입력 필요 |

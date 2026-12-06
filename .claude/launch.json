@@ -1,0 +1,15 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "lore",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["tsx", "src/server.ts"],
+      "env": {
+        "LORE_OAUTH_ISSUER": "http://localhost:18080/realms/lore",
+        "LORE_PUBLIC_URL": "http://localhost:8787"
+      },
+      "port": 8787
+    }
+  ]
+}

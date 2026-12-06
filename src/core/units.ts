@@ -1,0 +1,351 @@
+// 지식 단위 읽기: 목록, 검색, 본문. MCP 도구와 REST API가 같은 함수를 부른다.
+import { db } from '../db.js';
+import { config } from '../config.js';
+import { embed, embeddingsEnabled, toVectorLiteral } from './embed.js';
+import { effectiveReadGroups, loadDomains, readableDomains } from './access.js';
+import {
+  DEFAULT_REVIEW_INTERVAL,
+  EXTRA_FIELDS,
+  LoreError,
+  type Principal,
+  type SearchHit,
+  type Unit,
+  type UnitStatus,
+  type UnitType
+} from './types.js';
+
+export const SEARCH_DEFAULT_LIMIT = 10;
+export const SEARCH_MAX_LIMIT = 25;
+export const READ_MAX_IDS = 10;
+export const READ_BODY_BUDGET = 20_000;
+const RRF_K = 60;
+const MIN_VECTOR_SIM = Number(process.env.LORE_MIN_VECTOR_SIM ?? 0.5);
+const MIN_KEYWORD_COVERAGE = 0.5;
+
+const UNIT_COLUMNS = `id, type, title, summary, body, domain, tags, status, superseded_by, sources, owner,
+  valid_from, valid_until, reviewed_at, review_interval_days, links, extra, version, created_by, updated_by,
+  created_at, updated_at`;
+
+export function reviewInterval(type: UnitType, explicit: number | null): number | null {
+  if (type === 'decision' || type === 'case') return null;
+  return explicit ?? DEFAULT_REVIEW_INTERVAL[type] ?? null;
+}
+
+export function isStale(u: { type: UnitType; status: string; reviewed_at: string; review_interval_days: number | null }, today = new Date()): boolean {
+  if (u.status !== 'active') return false;
+  const days = reviewInterval(u.type, u.review_interval_days);
+  if (!days) return false;
+  const due = new Date(u.reviewed_at + 'T00:00:00Z').getTime() + days * 86_400_000;
+  return due < today.getTime();
+}
+
+export function rowToUnit(r: Record<string, any>, readGroups: string[]): Unit {
+  const extra = (r.extra ?? {}) as Record<string, unknown>;
+  const u: Unit = {
+    id: r.id,
+    type: r.type,
+    title: r.title,
+    summary: r.summary,
+    body: r.body,
+    domain: r.domain,
+    tags: r.tags,
+    status: r.status,
+    superseded_by: r.superseded_by,
+    sources: r.sources,
+    owner: r.owner,
+    valid_from: r.valid_from,
+    valid_until: r.valid_until,
+    reviewed_at: r.reviewed_at,
+    review_interval_days: r.review_interval_days,
+    links: r.links,
+    access: { read: readGroups },
+    version: r.version,
+    created_by: r.created_by,
+    updated_by: r.updated_by,
+    created_at: new Date(r.created_at).toISOString(),
+    updated_at: new Date(r.updated_at).toISOString(),
+    stale: false
+  };
+  for (const k of EXTRA_FIELDS[u.type]) if (extra[k] !== undefined) (u as any)[k] = extra[k];
+  u.stale = isStale(u);
+  return u;
+}
+
+export function cite(u: { id: string; title: string; version: number }): string {
+  return `[${u.id}] ${u.title} (v${u.version})`;
+}
+
+function encodeCursor(offset: number): string {
+  return Buffer.from(JSON.stringify({ o: offset })).toString('base64url');
+}
+function decodeCursor(c?: string): number {
+  if (!c) return 0;
+  try {
+    const o = JSON.parse(Buffer.from(c, 'base64url').toString()).o;
+    if (Number.isInteger(o) && o >= 0) return o;
+  } catch {}
+  throw new LoreError('invalid_argument', 'cursor 값이 올바르지 않다.', '이전 응답의 next_cursor를 그대로 넘긴다.');
+}
+
+function domainFilterSql(param: string): string {
+  return `(u.domain = ${param} OR u.domain LIKE ${param} || '/%')`;
+}
+
+// ───────────── 목록 ─────────────
+
+export interface CatalogResult {
+  domain: string | null;
+  domains: { path: string; owner: string; description: string; unit_count: number }[];
+  units: { id: string; type: UnitType; title: string; summary: string; domain: string; stale: boolean; name?: string }[];
+  next_cursor: string | null;
+}
+
+export async function catalog(p: Principal, opts: { domain?: string; type?: UnitType; cursor?: string }): Promise<CatalogResult> {
+  const readable = await readableDomains(p);
+  const all = await loadDomains();
+  const domainsReadable = all.filter(d => readable.includes(d.path));
+  if (opts.domain && !readable.includes(opts.domain)) {
+    throw new LoreError('not_found', `도메인을 찾을 수 없다: ${opts.domain}`, 'lore_catalog를 domain 없이 불러 도메인 트리를 본다.');
+  }
+  const counts = new Map<string, number>(
+    (
+      await db().query<{ domain: string; n: string }>(
+        `SELECT domain, count(*) n FROM units WHERE status = 'active' AND domain = ANY($1) ${opts.type ? 'AND type = $2' : ''} GROUP BY domain`,
+        opts.type ? [readable, opts.type] : [readable]
+      )
+    ).rows.map(r => [r.domain, Number(r.n)])
+  );
+  const subtreeCount = (path: string) =>
+    [...counts].filter(([d]) => d === path || d.startsWith(path + '/')).reduce((s, [, n]) => s + n, 0);
+
+  const parent = opts.domain ?? null;
+  const children = domainsReadable.filter(d =>
+    parent ? d.path.startsWith(parent + '/') && !d.path.slice(parent.length + 1).includes('/') : !d.path.includes('/')
+  );
+  const domains = children.map(d => ({ path: d.path, owner: d.owner, description: d.description, unit_count: subtreeCount(d.path) }));
+
+  let units: CatalogResult['units'] = [];
+  let next: string | null = null;
+  if (opts.domain || opts.type) {
+    const offset = decodeCursor(opts.cursor);
+    const pageSize = 50;
+    const params: unknown[] = [readable];
+    let where = `u.status = 'active' AND u.domain = ANY($1)`;
+    if (opts.domain) {
+      params.push(opts.domain);
+      // 도메인을 주면 그 도메인에 직접 속한 단위, type만 주면 전체에서 찾는다
+      where += ` AND u.domain = $${params.length}`;
+    }
+    if (opts.type) {
+      params.push(opts.type);
+      where += ` AND u.type = $${params.length}`;
+    }
+    params.push(pageSize + 1, offset);
+    const rows = (
+      await db().query(
+        `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, extra
+           FROM units u WHERE ${where} ORDER BY title, id LIMIT $${params.length - 1} OFFSET $${params.length}`,
+        params
+      )
+    ).rows;
+    units = rows.slice(0, pageSize).map(r => ({
+      id: r.id,
+      type: r.type,
+      title: r.title,
+      summary: r.summary,
+      domain: r.domain,
+      stale: isStale(r),
+      ...(r.type === 'skill' ? { name: r.extra.skill_name } : r.type === 'prompt' ? { name: r.extra.prompt_name } : {})
+    }));
+    if (rows.length > pageSize) next = encodeCursor(offset + pageSize);
+  }
+  return { domain: parent, domains, units, next_cursor: next };
+}
+
+// ───────────── 검색 ─────────────
+
+export interface SearchOptions {
+  query: string;
+  type?: UnitType;
+  domain?: string;
+  include_inactive?: boolean;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface SearchResult {
+  results: SearchHit[];
+  next_cursor: string | null;
+  mode: 'hybrid' | 'keyword';
+}
+
+export function tokenize(q: string): string[] {
+  return [...new Set(q.toLowerCase().split(/[\s,.;:!?()"'`[\]{}<>]+/).filter(t => t.length > 0))].slice(0, 16);
+}
+
+export async function search(p: Principal, opts: SearchOptions): Promise<SearchResult> {
+  const query = opts.query.trim();
+  if (!query) throw new LoreError('invalid_argument', 'query가 비어 있다.', '찾을 내용을 문장이나 키워드로 넣는다.');
+  const limit = opts.limit ?? SEARCH_DEFAULT_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1 || limit > SEARCH_MAX_LIMIT) {
+    throw new LoreError('invalid_argument', `limit은 1~${SEARCH_MAX_LIMIT} 사이여야 한다.`, `기본값은 ${SEARCH_DEFAULT_LIMIT}이다.`);
+  }
+  const offset = decodeCursor(opts.cursor);
+  const readable = await readableDomains(p);
+  const statuses: UnitStatus[] = opts.include_inactive ? ['active', 'deprecated', 'superseded'] : ['active'];
+
+  const params: unknown[] = [readable, statuses];
+  let filter = `u.domain = ANY($1) AND u.status = ANY($2)`;
+  if (opts.type) {
+    params.push(opts.type);
+    filter += ` AND u.type = $${params.length}`;
+  }
+  if (opts.domain) {
+    params.push(opts.domain);
+    filter += ` AND ${domainFilterSql('$' + params.length)}`;
+  }
+
+  // 키워드: pg_bigm 2-gram 색인. 토큰 적중 비율과 제목 유사도로 순위를 매긴다.
+  const tokens = tokenize(query);
+  const kwParams = [...params, tokens, query.toLowerCase()];
+  const tp = `$${kwParams.length - 1}`;
+  const qp = `$${kwParams.length}`;
+  const kwRows = (
+    await db().query<{ id: string; coverage: number; sim: number }>(
+      `SELECT u.id,
+              (SELECT count(*) FROM unnest(${tp}::text[]) t WHERE u.search_text LIKE likequery(t))::float / cardinality(${tp}::text[]) AS coverage,
+              bigm_similarity(lower(u.title), ${qp}) AS sim
+         FROM units u
+        WHERE ${filter}
+          AND (u.search_text LIKE likequery(${qp}) OR u.search_text LIKE ANY (SELECT likequery(t) FROM unnest(${tp}::text[]) t))
+        ORDER BY coverage DESC, sim DESC
+        LIMIT 100`,
+      kwParams
+    )
+  ).rows.filter(r => r.coverage >= MIN_KEYWORD_COVERAGE);
+
+  // 벡터: BGE-M3 임베딩 코사인 유사도
+  let vecRows: { id: string; sim: number }[] = [];
+  let mode: SearchResult['mode'] = 'keyword';
+  if (embeddingsEnabled()) {
+    try {
+      const [qv] = await embed([query]);
+      const vParams = [...params, toVectorLiteral(qv!)];
+      vecRows = (
+        await db().query<{ id: string; sim: number }>(
+          `SELECT u.id, 1 - (u.embedding <=> $${vParams.length}::vector) AS sim
+             FROM units u
+            WHERE ${filter} AND u.embedding IS NOT NULL
+            ORDER BY u.embedding <=> $${vParams.length}::vector
+            LIMIT 100`,
+          vParams
+        )
+      ).rows.filter(r => r.sim >= MIN_VECTOR_SIM);
+      mode = 'hybrid';
+    } catch (e) {
+      console.error('[search] embedding failed, keyword only:', (e as Error).message);
+    }
+  }
+
+  // 순위 결합(RRF)
+  const score = new Map<string, number>();
+  kwRows.forEach((r, i) => score.set(r.id, (score.get(r.id) ?? 0) + 1 / (RRF_K + i + 1)));
+  vecRows.forEach((r, i) => score.set(r.id, (score.get(r.id) ?? 0) + 1 / (RRF_K + i + 1)));
+  const ranked = [...score].sort((a, b) => b[1] - a[1]);
+  const page = ranked.slice(offset, offset + limit);
+
+  const rows = page.length
+    ? (
+        await db().query(
+          `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, version, updated_at FROM units WHERE id = ANY($1)`,
+          [page.map(([id]) => id)]
+        )
+      ).rows
+    : [];
+  const byId = new Map(rows.map(r => [r.id, r]));
+  const maxScore = 2 / (RRF_K + 1);
+  const results: SearchHit[] = page.map(([id, s]) => {
+    const r = byId.get(id)!;
+    return {
+      id,
+      type: r.type,
+      title: r.title,
+      summary: r.summary,
+      domain: r.domain,
+      status: r.status,
+      stale: isStale(r),
+      score: Math.round((s / maxScore) * 1000) / 1000,
+      version: r.version,
+      updated_at: new Date(r.updated_at).toISOString()
+    };
+  });
+  return { results, next_cursor: offset + limit < ranked.length ? encodeCursor(offset + limit) : null, mode };
+}
+
+// ───────────── 본문 ─────────────
+
+export interface ReadItem {
+  unit: Unit | (Omit<Unit, 'body'> & { body?: undefined; truncated: true });
+  cite: string;
+  linked?: { rel: string; id: string; title: string; summary: string; status: string }[];
+}
+
+export interface ReadResult {
+  units: ReadItem[];
+  not_found: string[];
+}
+
+/** 권한 있는 단위 하나를 가져온다. 없거나 권한이 없으면 undefined */
+export async function getUnit(p: Principal, id: string, version?: number): Promise<Unit | undefined> {
+  const domains = await loadDomains();
+  const eff = effectiveReadGroups(domains);
+  const readable = await readableDomains(p);
+  const row = (await db().query(`SELECT ${UNIT_COLUMNS} FROM units WHERE id = $1`, [id])).rows[0];
+  if (!row || !readable.includes(row.domain)) return undefined;
+  if (row.status === 'draft' && row.created_by?.user !== p.user) return undefined;
+  if (version && version !== row.version) {
+    const snap = (await db().query('SELECT snapshot FROM unit_versions WHERE unit_id = $1 AND version = $2', [id, version])).rows[0];
+    if (!snap) return undefined;
+    return rowToUnit({ ...snap.snapshot }, eff.get(snap.snapshot.domain) ?? ['all']);
+  }
+  return rowToUnit(row, eff.get(row.domain)!);
+}
+
+export async function read(p: Principal, opts: { ids: string[]; include_links?: boolean; version?: number }): Promise<ReadResult> {
+  const ids = [...new Set(opts.ids)];
+  if (ids.length === 0) throw new LoreError('invalid_argument', 'ids가 비어 있다.', 'lore_search 결과의 id를 넣는다.');
+  if (ids.length > READ_MAX_IDS) throw new LoreError('too_many_ids', `ids는 최대 ${READ_MAX_IDS}개다.`, '필요한 단위만 나눠서 읽는다.');
+  if (opts.version && ids.length !== 1) throw new LoreError('invalid_argument', 'version은 id 하나와 함께 쓴다.', '');
+
+  const out: ReadResult = { units: [], not_found: [] };
+  let budget = READ_BODY_BUDGET;
+  for (const id of ids) {
+    const u = await getUnit(p, id, opts.version);
+    if (!u) {
+      out.not_found.push(id);
+      continue;
+    }
+    const item: ReadItem = { unit: u, cite: cite(u) };
+    if (u.body.length > budget) {
+      const { body: _b, ...rest } = u;
+      item.unit = { ...rest, truncated: true };
+    } else {
+      budget -= u.body.length;
+    }
+    if (opts.include_links && u.links.length) {
+      item.linked = [];
+      for (const l of u.links) {
+        const t = await getUnit(p, l.target_id);
+        if (t) item.linked.push({ rel: l.rel, id: t.id, title: t.title, summary: t.summary, status: t.status });
+      }
+    }
+    out.units.push(item);
+  }
+  return out;
+}
+
+export function buildSearchText(u: { title: string; summary: string; body: string; tags: string[]; aliases?: string[] }): string {
+  return [u.title, (u.aliases ?? []).join(' '), u.summary, u.tags.join(' '), u.body].join('\n').toLowerCase();
+}
+
+export const _internal = { UNIT_COLUMNS, config };

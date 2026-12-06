@@ -1,0 +1,151 @@
+// 코어 서비스, MCP 도구, REST API, 뷰 페이지가 함께 쓰는 타입.
+
+export const UNIT_TYPES = ['fact', 'term', 'procedure', 'decision', 'case', 'rule', 'skill', 'prompt'] as const;
+export type UnitType = (typeof UNIT_TYPES)[number];
+
+export const UNIT_STATUSES = ['draft', 'proposed', 'active', 'deprecated', 'superseded'] as const;
+export type UnitStatus = (typeof UNIT_STATUSES)[number];
+
+export const LINK_RELS = ['related', 'depends_on', 'part_of', 'example_of', 'contradicts'] as const;
+export type LinkRel = (typeof LINK_RELS)[number];
+
+export interface Source {
+  title: string;
+  url: string;
+  checked_at: string;
+}
+
+export interface Link {
+  rel: LinkRel;
+  target_id: string;
+}
+
+export interface Actor {
+  kind: 'human' | 'agent' | 'system';
+  user: string | null;
+  /** 에이전트 호출이면 클라이언트 이름 */
+  client?: string;
+}
+
+export interface SkillFile {
+  path: string;
+  content: string;
+}
+
+export interface PromptArgument {
+  name: string;
+  description?: string;
+  required?: boolean;
+}
+
+/** 유형별 추가 필드 */
+export interface UnitExtra {
+  aliases?: string[];
+  preconditions?: string[];
+  steps?: string[];
+  exceptions?: string[];
+  decided_at?: string;
+  decided_by?: string;
+  alternatives?: string[];
+  rationale?: string;
+  occurred_at?: string;
+  outcome?: string;
+  level?: 'must' | 'should';
+  applies_to?: string[];
+  skill_name?: string;
+  files?: SkillFile[];
+  prompt_name?: string;
+  arguments?: PromptArgument[];
+  template?: string;
+}
+
+export interface Unit extends UnitExtra {
+  id: string;
+  type: UnitType;
+  title: string;
+  summary: string;
+  body: string;
+  domain: string;
+  tags: string[];
+  status: UnitStatus;
+  superseded_by: string | null;
+  sources: Source[];
+  owner: string;
+  valid_from: string | null;
+  valid_until: string | null;
+  reviewed_at: string;
+  review_interval_days: number | null;
+  links: Link[];
+  access: { read: string[] };
+  version: number;
+  created_by: Actor;
+  updated_by: Actor;
+  created_at: string;
+  updated_at: string;
+  stale: boolean;
+}
+
+export interface SearchHit {
+  id: string;
+  type: UnitType;
+  title: string;
+  summary: string;
+  domain: string;
+  status: UnitStatus;
+  stale: boolean;
+  score: number;
+  version: number;
+  updated_at: string;
+}
+
+export interface Principal {
+  user: string;
+  groups: string[];
+  scopes: ('read' | 'propose')[];
+  /** 'pat' 개인 액세스 토큰, 'oauth' OAuth 액세스 토큰, 'system' 내부 */
+  auth: 'pat' | 'oauth' | 'system';
+  client?: string;
+  token_id?: string;
+}
+
+export const DEFAULT_REVIEW_INTERVAL: Partial<Record<UnitType, number>> = {
+  rule: 90,
+  procedure: 90,
+  skill: 90,
+  prompt: 90,
+  fact: 180,
+  term: 180
+};
+
+export const EXTRA_FIELDS: Record<UnitType, (keyof UnitExtra)[]> = {
+  fact: [],
+  term: ['aliases'],
+  procedure: ['preconditions', 'steps', 'exceptions'],
+  decision: ['decided_at', 'decided_by', 'alternatives', 'rationale'],
+  case: ['occurred_at', 'outcome'],
+  rule: ['level', 'applies_to'],
+  skill: ['skill_name', 'files'],
+  prompt: ['prompt_name', 'arguments', 'template']
+};
+
+export type ErrorCode =
+  | 'not_found'
+  | 'invalid_argument'
+  | 'too_many_ids'
+  | 'conflict'
+  | 'rate_limited'
+  | 'forbidden'
+  | 'unauthorized';
+
+export class LoreError extends Error {
+  constructor(
+    public code: ErrorCode,
+    message: string,
+    public hint = ''
+  ) {
+    super(message);
+  }
+  toJSON() {
+    return { code: this.code, message: this.message, hint: this.hint };
+  }
+}

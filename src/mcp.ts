@@ -1,0 +1,214 @@
+// MCP 서버: lore_ 접두사 도구 7개(읽기 전용 6개, 쓰기 1개) + MCP prompts + Skills 확장.
+import { McpServer, type CallToolResult, type McpRequestContext } from '@modelcontextprotocol/server';
+import { SkillCatalog, memorySkillFiles } from '@modelcontextprotocol/server/ext/skills';
+import * as z from 'zod/v4';
+import { SERVER_INSTRUCTIONS, buildGuide } from './guide.js';
+import { SERVER_NAME, SERVER_VERSION } from './config.js';
+import { catalog, read, search, SEARCH_MAX_LIMIT, READ_MAX_IDS } from './core/units.js';
+import { propose } from './core/proposals.js';
+import { promptGet, publishedPrompts, publishedSkills, skillGet } from './core/skills.js';
+import { logToolCall } from './core/usage.js';
+import { proposeInputSchema } from './core/schema.js';
+import { LoreError, UNIT_TYPES, type Principal } from './core/types.js';
+
+const RO = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
+const anyObj = z.object({}).passthrough();
+
+export interface LoreContext extends McpRequestContext {
+  principal: Principal;
+}
+
+/** 도구 실행을 감싸 결과 형식, 오류 형식, 사용 로그를 통일한다. */
+async function run(
+  p: Principal,
+  tool: string,
+  args: Record<string, unknown>,
+  fn: () => Promise<{ data: Record<string, unknown>; count?: number; unitIds?: string[] }>
+): Promise<CallToolResult> {
+  const t0 = Date.now();
+  try {
+    const { data, count, unitIds } = await fn();
+    await logToolCall({ user: p.user, client: p.client ?? null, tool, args, result_count: count ?? null, unit_ids: unitIds ?? [], error_code: null, duration_ms: Date.now() - t0 });
+    return { structuredContent: data, content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
+  } catch (e) {
+    const err =
+      e instanceof LoreError
+        ? e
+        : e instanceof z.ZodError
+          ? new LoreError('invalid_argument', e.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; '), '')
+          : new LoreError('invalid_argument', (e as Error).message, '');
+    if (!(e instanceof LoreError) && !(e instanceof z.ZodError)) console.error(`[${tool}]`, e);
+    await logToolCall({ user: p.user, client: p.client ?? null, tool, args, result_count: null, unit_ids: [], error_code: err.code, duration_ms: Date.now() - t0 });
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: err.toJSON() }) }] };
+  }
+}
+
+let skillCache: { key: string; catalog: SkillCatalog } | undefined;
+
+async function skillCatalogFor(p: Principal): Promise<SkillCatalog | undefined> {
+  const skills = await publishedSkills(p);
+  if (!skills.length) return undefined;
+  const key = skills.map(s => `${s.id}@${s.version}`).join(',');
+  if (skillCache?.key === key) return skillCache.catalog;
+  const files: Record<string, string> = {};
+  for (const s of skills) for (const f of s.extra.files) files[`${s.extra.skill_name}/${f.path}`] = f.content;
+  const cat = await SkillCatalog.load(memorySkillFiles(files), { onWarning: w => console.warn('[skills]', w.path, w.message) });
+  skillCache = { key, catalog: cat };
+  return cat;
+}
+
+export async function createLoreServer(ctx: McpRequestContext, p: Principal): Promise<McpServer> {
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: SERVER_INSTRUCTIONS });
+
+  // 도구는 항상 같은 순서로 등록한다(tools/list 순서 고정).
+  server.registerTool(
+    'lore_guide',
+    {
+      title: 'Lore 사용 규칙',
+      description: '사용 규칙, 최상위 도메인 목록, 지식 단위 유형 목록을 돌려준다. Lore를 쓰기 전에 가장 먼저 호출한다.',
+      outputSchema: z.object({ rules: z.array(z.string()), domains: z.array(anyObj), types: z.array(anyObj), tools: z.array(z.string()), caller: anyObj }),
+      annotations: RO
+    },
+    async () => run(p, 'lore_guide', {}, async () => ({ data: await buildGuide(p) }))
+  );
+
+  server.registerTool(
+    'lore_catalog',
+    {
+      title: '도메인과 단위 목록',
+      description:
+        "도메인 트리나 한 도메인의 단위 목록을 본다. domain을 비우면 최상위 도메인과 단위 수를, 주면 하위 도메인과 그 도메인의 단위(id, title, summary)를 돌려준다. type: 'skill' 또는 'prompt'로 스킬과 프롬프트 목록을 얻는다.",
+      inputSchema: z.object({
+        domain: z.string().optional().describe('도메인 경로. 예: finance/settlement'),
+        type: z.enum(UNIT_TYPES).optional().describe('유형 필터'),
+        cursor: z.string().optional().describe('이전 응답의 next_cursor')
+      }),
+      outputSchema: z.object({ domain: z.string().nullable(), domains: z.array(anyObj), units: z.array(anyObj), next_cursor: z.string().nullable() }),
+      annotations: RO
+    },
+    async args =>
+      run(p, 'lore_catalog', args, async () => {
+        const r = await catalog(p, args);
+        return { data: r as unknown as Record<string, unknown>, count: r.units.length + r.domains.length };
+      })
+  );
+
+  server.registerTool(
+    'lore_search',
+    {
+      title: '지식 검색',
+      description: `질의로 지식 단위를 찾는다. 결과에는 요약만 싣는다. 본문은 lore_read로 읽는다. 기본은 active 상태만, limit 기본 10·최대 ${SEARCH_MAX_LIMIT}.`,
+      inputSchema: z.object({
+        query: z.string().min(1).describe('찾을 내용. 문장이나 키워드'),
+        type: z.enum(UNIT_TYPES).optional(),
+        domain: z.string().optional().describe('도메인 경로. 하위 도메인을 포함한다'),
+        include_inactive: z.boolean().optional().describe('deprecated, superseded도 포함'),
+        limit: z.number().int().min(1).max(SEARCH_MAX_LIMIT).optional(),
+        cursor: z.string().optional()
+      }),
+      outputSchema: z.object({ results: z.array(anyObj), next_cursor: z.string().nullable(), mode: z.string() }),
+      annotations: RO
+    },
+    async args =>
+      run(p, 'lore_search', args, async () => {
+        const r = await search(p, args);
+        return { data: r as unknown as Record<string, unknown>, count: r.results.length, unitIds: r.results.map(x => x.id) };
+      })
+  );
+
+  server.registerTool(
+    'lore_read',
+    {
+      title: '단위 본문 읽기',
+      description: `단위의 전체 필드와 인용용 cite를 돌려준다. ids는 최대 ${READ_MAX_IDS}개, 응답 본문 합계는 2만 자까지이고 넘는 단위는 본문 없이 truncated: true로 온다.`,
+      inputSchema: z.object({
+        ids: z.array(z.string()).min(1).describe('단위 id 목록'),
+        include_links: z.boolean().optional().describe('links 대상의 제목과 요약도 함께'),
+        version: z.number().int().positive().optional().describe('과거 버전. id 하나와 함께 쓴다')
+      }),
+      outputSchema: z.object({ units: z.array(anyObj), not_found: z.array(z.string()) }),
+      annotations: RO
+    },
+    async args =>
+      run(p, 'lore_read', args, async () => {
+        const r = await read(p, args);
+        return { data: r as unknown as Record<string, unknown>, count: r.units.length, unitIds: r.units.map(u => u.unit.id) };
+      })
+  );
+
+  server.registerTool(
+    'lore_skill_get',
+    {
+      title: '스킬 파일 읽기',
+      description: "스킬 파일을 읽는다. path를 비우면 SKILL.md. 응답에 그 스킬의 파일 목록이 함께 온다. 스킬 목록은 lore_catalog에 type: 'skill'.",
+      inputSchema: z.object({ name: z.string().describe('스킬 이름(skill_name)'), path: z.string().optional().describe('스킬 폴더 안의 파일 경로') }),
+      outputSchema: z.object({ skill: anyObj, path: z.string(), content: z.string(), files: z.array(anyObj) }),
+      annotations: RO
+    },
+    async args =>
+      run(p, 'lore_skill_get', args, async () => {
+        const r = await skillGet(p, args.name, args.path);
+        return { data: r, count: 1, unitIds: [r.skill.id] };
+      })
+  );
+
+  server.registerTool(
+    'lore_prompt_get',
+    {
+      title: '프롬프트 채우기',
+      description: "프롬프트를 인자로 채워 완성된 메시지 목록을 돌려준다. 프롬프트 목록은 lore_catalog에 type: 'prompt'.",
+      inputSchema: z.object({ name: z.string().describe('프롬프트 이름(prompt_name)'), arguments: z.record(z.string(), z.string()).optional() }),
+      outputSchema: z.object({ prompt: anyObj, messages: z.array(anyObj) }),
+      annotations: RO
+    },
+    async args =>
+      run(p, 'lore_prompt_get', args, async () => {
+        const r = await promptGet(p, args.name, args.arguments);
+        return { data: r, count: 1, unitIds: [r.prompt.id] };
+      })
+  );
+
+  server.registerTool(
+    'lore_propose',
+    {
+      title: '지식 변경 제안',
+      description:
+        '지식의 신규(create), 수정(update), 폐기(deprecate)를 제안한다. 직접 반영되지 않고 도메인 소유자가 검토한다. reason은 항상, sources는 create와 update에 필수, update에는 읽은 version을 base_version으로 넣는다. 반환된 checks에 중복·충돌 후보가 있으면 사용자에게 알린다.',
+      inputSchema: proposeInputSchema,
+      outputSchema: z.object({ proposal_id: z.string(), status: z.string(), checks: anyObj, review_url: z.string(), result_version: z.number().nullable() }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    async args =>
+      run(p, 'lore_propose', { action: args.action, target_id: args.target_id ?? null }, async () => {
+        const r = await propose(p, args);
+        return { data: r as unknown as Record<string, unknown>, count: 1, unitIds: args.target_id ? [args.target_id] : [] };
+      })
+  );
+
+  // MCP prompts: 지원하는 클라이언트를 위한 추가 경로
+  for (const pr of await publishedPrompts(p)) {
+    const argsShape: Record<string, z.ZodType> = {};
+    for (const a of pr.extra.arguments ?? []) {
+      const s = z.string().describe(a.description ?? a.name);
+      argsShape[a.name] = a.required ? s : s.optional();
+    }
+    server.registerPrompt(
+      pr.extra.prompt_name,
+      { title: pr.title, description: pr.summary, argsSchema: z.object(argsShape) as any },
+      (async (args: Record<string, string | undefined>) => {
+        const t0 = Date.now();
+        const clean = Object.fromEntries(Object.entries(args).filter(([, v]) => v !== undefined)) as Record<string, string>;
+        const r = await promptGet(p, pr.extra.prompt_name, clean);
+        await logToolCall({ user: p.user, client: p.client ?? null, tool: 'prompts/get', args: { name: pr.extra.prompt_name }, result_count: 1, unit_ids: [pr.id], error_code: null, duration_ms: Date.now() - t0 });
+        return { description: pr.summary, messages: r.messages };
+      }) as any
+    );
+  }
+
+  // Skills 확장(io.modelcontextprotocol/skills): skills/list, skills/get, resources/read
+  const cat = await skillCatalogFor(p);
+  cat?.attach(server);
+
+  void ctx;
+  return server;
+}

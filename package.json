@@ -1,0 +1,49 @@
+{
+  "name": "lore",
+  "version": "0.0.1",
+  "description": "Lore 사내 지식 베이스 MCP 서버",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "web:dev": "vite --config web/vite.config.ts",
+    "web:build": "vite build --config web/vite.config.ts",
+    "build": "tsc && npm run web:build",
+    "start": "node dist/server.js",
+    "lore": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit && tsc -p web",
+    "test": "tsx --test --test-concurrency=1 test/lore.test.ts",
+    "test:oauth": "tsx --test test/oauth.test.ts"
+  },
+  "type": "module",
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@modelcontextprotocol/server": "^2.4.0",
+    "fflate": "^0.8.3",
+    "hono": "^4.13.23",
+    "jose": "^6.3.0",
+    "pg": "^8.23.1",
+    "ulid": "^3.0.2",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@radix-ui/react-icons": "^1.3.2",
+    "@radix-ui/themes": "^3.3.0",
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "pretendard": "^1.3.9",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.7",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,105 @@
+/* Radix Themes 위에 얹는 최소한의 스타일. 색과 간격은 Radix 토큰(--gray-*, --accent-*, --space-*)만 쓴다. */
+.radix-themes {
+  --default-font-family: 'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont, system-ui, 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
+  --code-font-family: 'JetBrains Mono', 'D2Coding', SFMono-Regular, Menlo, Consolas, monospace;
+  --heading-font-family: var(--default-font-family);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+body { margin: 0; }
+a.plain { color: inherit; text-decoration: none; }
+
+/* 상단 막대 */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: color-mix(in oklab, var(--color-background) 82%, transparent);
+  backdrop-filter: saturate(1.4) blur(12px);
+  border-bottom: 1px solid var(--gray-a4);
+}
+.mainnav { box-shadow: none; overflow-x: auto; }
+.logo-mark {
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-3);
+  background: linear-gradient(135deg, var(--accent-9), var(--accent-11));
+  color: var(--accent-contrast);
+  font-weight: 800;
+}
+.logo-md { width: 28px; height: 28px; font-size: 15px; }
+.logo-lg { width: 36px; height: 36px; font-size: 19px; }
+.avatar-btn { all: unset; cursor: pointer; border-radius: 999px; display: inline-flex; }
+.avatar-btn:focus-visible { outline: 2px solid var(--focus-8); outline-offset: 2px; }
+
+.login-bg {
+  min-height: 100vh;
+  background:
+    radial-gradient(60rem 30rem at 10% -10%, var(--accent-a3), transparent 60%),
+    radial-gradient(50rem 30rem at 110% 110%, var(--violet-a3), transparent 60%),
+    var(--color-background);
+}
+
+/* 탐색 */
+.explore { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: var(--space-6); align-items: start; }
+.explore aside { position: sticky; top: 80px; }
+.tree-item {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 10px;
+  border-radius: var(--radius-2);
+  cursor: pointer;
+  color: var(--gray-12);
+  font-size: var(--font-size-2);
+}
+.tree-item:hover { background: var(--gray-a3); }
+.tree-item:focus-visible { outline: 2px solid var(--focus-8); }
+.tree-item.on { background: var(--accent-a3); color: var(--accent-11); font-weight: 600; }
+.unit-card { transition: border-color 120ms, box-shadow 120ms; }
+.unit-card:hover { box-shadow: 0 0 0 1px var(--accent-a7), 0 4px 16px -8px var(--accent-a6); }
+
+/* 본문과 코드 */
+.code {
+  font-family: var(--code-font-family);
+  font-size: 12.5px;
+  line-height: 1.6;
+  background: var(--gray-a2);
+  border: 1px solid var(--gray-a4);
+  border-radius: var(--radius-3);
+  padding: var(--space-3) var(--space-4);
+  margin: var(--space-2) 0;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+.code.raw { max-height: 70vh; }
+.md { font-size: var(--font-size-3); line-height: 1.75; color: var(--gray-12); }
+.md p { margin: 0.7em 0; }
+.md h3, .md h4, .md h5, .md h6 { margin: 1.4em 0 0.4em; line-height: 1.35; }
+.md ol, .md ul { padding-left: 1.4em; }
+.md li { margin: 0.2em 0; }
+.md code { font-family: var(--code-font-family); font-size: 0.88em; background: var(--gray-a3); border-radius: var(--radius-1); padding: 0.1em 0.35em; }
+.md a { color: var(--accent-11); }
+
+.diff { font-family: var(--default-font-family); font-size: var(--font-size-2); } /* 비교 대상은 대부분 한국어 문장이라 본문 글꼴로 보여 준다 */
+.diff div { white-space: pre-wrap; }
+.diff .op { display: inline-block; width: 1.4em; color: var(--gray-9); user-select: none; }
+.diff .add { background: var(--green-a3); }
+.diff .add .op { color: var(--green-11); }
+.diff .del { background: var(--red-a3); text-decoration: line-through; text-decoration-color: var(--red-a7); }
+.diff .del .op { color: var(--red-11); }
+
+.args { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--code-font-family); font-size: 12px; }
+.token { word-break: break-all; user-select: all; }
+.stat-num { font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+.nowrap { white-space: nowrap; }
+
+@media (max-width: 860px) {
+  .explore { grid-template-columns: 1fr; }
+  .explore aside { position: static; }
+  .tree { flex-direction: row !important; flex-wrap: wrap; }
+  .tree .tree-item { width: auto; gap: 8px; border: 1px solid var(--gray-a5); border-radius: 999px; padding: 4px 12px; }
+}

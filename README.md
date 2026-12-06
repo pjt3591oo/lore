@@ -20,6 +20,8 @@
 
 필요한 것: Node.js 20 이상, Docker, Ollama.
 
+명령은 Windows PowerShell과 bash(macOS, Linux, Git Bash, WSL)에서 똑같이 동작한다. 셸마다 다른 명령은 두 가지를 함께 적었다.
+
 ```powershell
 npm install
 ```
@@ -36,8 +38,16 @@ docker compose --profile oauth up -d keycloak
 ollama pull bge-m3
 ```
 
+`.env` 만들기(PowerShell):
+
 ```powershell
 Copy-Item .env.example .env
+```
+
+`.env` 만들기(bash):
+
+```bash
+cp .env.example .env
 ```
 
 ```powershell
@@ -52,8 +62,16 @@ npm run lore -- domain add hr --owner people-team --desc 인사
 npm run lore -- import examples/knowledge --owner people-team
 ```
 
+뷰 페이지를 빌드하고 서버 띄우기(PowerShell):
+
 ```powershell
 npm run web:build; npm run dev
+```
+
+뷰 페이지를 빌드하고 서버 띄우기(bash):
+
+```bash
+npm run web:build && npm run dev
 ```
 
 `http://localhost:8787`(또는 `npm run web:dev`로 띄운 `http://localhost:5173`)에서 "회사 계정으로 로그인"을 누르면 Keycloak 로그인 화면으로 넘어간다. 테스트 계정은 `docker/keycloak/lore-realm.json`의 `admin`(관리자), `alice`, `bob`이다. 로그아웃하면 Keycloak 세션도 끝나서 다른 계정으로 다시 로그인할 수 있다.

@@ -13,6 +13,7 @@
 | 인증 | `src/auth.ts` | OAuth 액세스 토큰(Keycloak 발급 JWT) 또는 개인 액세스 토큰 |
 | DB | `migrations/` | PostgreSQL 18 + pgvector(벡터 검색) + pg_bigm 1.2(한국어 2-gram 키워드 색인) |
 | 임베딩 | `src/core/embed.ts` | Ollama 호환 `/api/embed`, 기본 BGE-M3(1024차원). 사내 지식이 외부 API로 나가지 않는다 |
+| 모순 판정 | `src/core/judge.ts` | 제안 내용과 비슷한 기존 단위의 관계(같은 대상, 모순, 관련, 무관)를 사내 서빙 LLM으로 판정한다. 선택 기능 |
 
 검색은 키워드(pg_bigm)와 벡터(pgvector) 결과를 순위로 결합(RRF)한다. 임베딩 서버가 없으면 키워드 검색만 한다.
 
@@ -112,6 +113,8 @@ docker compose --profile app up -d --build
 | `LORE_PORT`, `LORE_HOST` | `8787`, `0.0.0.0` | 수신 주소 |
 | `LORE_PUBLIC_URL` | `http://localhost:8787` | 외부에서 보이는 주소. 검토 화면 URL과 OAuth 메타데이터에 쓴다 |
 | `LORE_EMBED_URL`, `LORE_EMBED_MODEL` | `http://localhost:11434`, `bge-m3` | 임베딩 서버. `none`이면 키워드 검색만 |
+| `LORE_LLM_URL`, `LORE_LLM_MODEL` | (없음), `qwen4-35b-a3b-compact` | 모순 판정 LLM(OpenAI 호환 `/v1/chat/completions`). 비우면 제목·임베딩 유사도로만 중복·충돌 후보를 찾는다 |
+| `LORE_LLM_API_KEY`, `LORE_LLM_TIMEOUT_MS` | (없음), `60000` | LLM 서버가 키를 요구할 때의 키, 판정 호출 제한 시간 |
 | `LORE_MIN_VECTOR_SIM` | `0.5` | 벡터 검색 결과로 인정할 최소 코사인 유사도 |
 | `LORE_OAUTH_ISSUER` | (없음) | 인가 서버 issuer. 비우면 개인 액세스 토큰만 받는다 |
 | `LORE_OAUTH_AUDIENCE`, `LORE_OAUTH_GROUPS_CLAIM` | `lore`, `groups` | JWT 검증 기준 |
@@ -134,6 +137,7 @@ docker compose --profile app up -d --build
 | `import <폴더> [--owner <기본 소유자>]` | frontmatter 마크다운과 스킬 폴더(SKILL.md) 가져오기. 같은 단위는 갱신한다 |
 | `export <폴더>` | 단위마다 frontmatter 마크다운으로 내보내기(백업, 이식) |
 | `eval <평가세트.json>` | 검색 품질 평가. 상위 5개 85%, 1위 60% 미만이면 실패 |
+| `judge-eval <평가세트.json>` | 모순 판정 LLM 품질 평가(`examples/judge-eval.json`). 정확도 85% 미만이거나 놓친 모순이 10%를 넘으면 실패 |
 | `reindex` / `jobs` | 임베딩 다시 만들기 / 대기 작업 실행 |
 | `report` | 클라이언트별 프로토콜 개정판, server/discover, 선언한 확장 |
 

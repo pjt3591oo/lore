@@ -173,7 +173,7 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
     {
       title: '지식 변경 제안',
       description:
-        '지식의 신규(create), 수정(update), 폐기(deprecate)를 제안한다. 직접 반영되지 않고 도메인 소유자가 검토한다. reason은 항상, sources는 create와 update에 필수, update에는 읽은 version을 base_version으로 넣는다. 반환된 checks에 중복·충돌 후보가 있으면 사용자에게 알린다.',
+        '지식의 신규(create), 수정(update), 폐기(deprecate)를 제안한다. 직접 반영되지 않고 도메인 소유자가 검토한다. reason은 항상, sources는 create와 update에 필수, update에는 읽은 version을 base_version으로 넣는다. create 전에 lore_search로 같은 대상의 단위가 있는지 찾고, 있으면 update로 고친다(같은 제목의 현행 단위가 있으면 create는 conflict로 거절된다). 반환된 checks에 중복·충돌 후보, 대기 중인 다른 제안(pending), 확인할 점(warnings)이 있으면 사용자에게 알린다.',
       inputSchema: proposeInputSchema,
       outputSchema: z.object({ proposal_id: z.string(), status: z.string(), checks: anyObj, review_url: z.string(), result_version: z.number().nullable() }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }

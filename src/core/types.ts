@@ -92,6 +92,8 @@ export interface SearchHit {
   summary: string;
   domain: string;
   status: UnitStatus;
+  /** superseded 단위(include_inactive 검색)에서 대체 단위 */
+  superseded_by?: string;
   stale: boolean;
   score: number;
   version: number;

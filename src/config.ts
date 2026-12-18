@@ -21,6 +21,12 @@ export const config = {
   embedModel: env.LORE_EMBED_MODEL ?? 'bge-m3',
   embedDim: 1024,
 
+  /** 모순 판정 LLM: OpenAI 호환 /v1/chat/completions. 'none'이면 제목·임베딩 유사도로만 후보를 찾는다. */
+  llmUrl: (env.LORE_LLM_URL || 'none').replace(/\/$/, ''),
+  llmModel: env.LORE_LLM_MODEL ?? 'qwen4-35b-a3b-compact',
+  llmApiKey: env.LORE_LLM_API_KEY ?? '',
+  llmTimeoutMs: Number(env.LORE_LLM_TIMEOUT_MS ?? 60_000),
+
   /** 운영 시작일. 이 날부터 4주 동안은 모든 제안을 사람이 검토한다. */
   launchDate: env.LORE_LAUNCH_DATE ?? new Date().toISOString().slice(0, 10),
   autoApproveAfterDays: Number(env.LORE_AUTO_APPROVE_AFTER_DAYS ?? 28),

@@ -9,6 +9,8 @@ import { propose, decide } from './core/proposals.js';
 import { search, getUnit } from './core/units.js';
 import { drainJobs } from './core/jobs.js';
 import { enqueue } from './core/audit.js';
+import { judgeEnabled, judgeRelations, type JudgeUnit, type Relation } from './core/judge.js';
+import { config } from './config.js';
 import { stableJson } from './core/util.js';
 import { EXTRA_FIELDS, type Principal, type Unit } from './core/types.js';
 
@@ -25,6 +27,7 @@ const USAGE = `사용법: npm run lore -- <명령>
   import <폴더> [--owner <기본 소유자>]          마크다운(frontmatter)과 스킬 폴더 가져오기
   export <폴더>                                   단위마다 frontmatter 마크다운으로 내보내기
   eval <평가세트.json> [--user <u>]                검색 품질 평가
+  judge-eval <평가세트.json>                       모순 판정 LLM 품질 평가(LORE_LLM_URL 필요)
   reindex                                         모든 단위 임베딩 다시 만들기
   jobs                                            대기 중인 작업 실행
   report                                          클라이언트별 실측 결과`;
@@ -92,9 +95,11 @@ async function importDir(dir: string, defaultOwner?: string) {
         }
       }
       const r = existing
-        ? await propose(SYSTEM, { action: 'update', target_id: existing.id, base_version: existing.version, unit: fields, reason: `가져오기: ${relative(dir, file)}`, sources })
+        ? await propose(SYSTEM, { action: 'update', target_id: existing.id, base_version: existing.version, unit: fields, reason: `가져오기: ${relative(dir, file)}`, sources: unit.sources?.length || !existing.sources.length ? sources : existing.sources })
         : await propose(SYSTEM, { action: 'create', unit: { ...fields, sources }, reason: `가져오기: ${relative(dir, file)}`, sources });
-      if (r.status === 'pending') await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import' });
+      if (r.status === 'pending') await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import', acknowledge_conflicts: true });
+      const similar = [...r.checks.duplicates, ...r.checks.conflicts];
+      if (!existing && similar.length) problems.push(`${file}: 비슷한 기존 단위가 있다(${similar.join(', ')}). 같은 대상이면 하나로 합친다`);
       if (r.checks.sensitive.length) problems.push(`${file}: 민감정보 패턴 ${r.checks.sensitive.map(s => s.pattern).join(', ')}`);
       existing ? updated++ : created++;
     } catch (e) {
@@ -211,6 +216,44 @@ export async function runEval(cases: EvalCase[], p: Principal) {
   return res;
 }
 
+interface JudgeCase {
+  name: string;
+  candidate: JudgeUnit;
+  /** expected: 받아들일 수 있는 관계(하나 이상) */
+  existing: (JudgeUnit & { id: string; expected: Relation[] })[];
+}
+
+/** 모순 판정 평가. 모순을 놓치는 것(모순인데 related·unrelated)이 가장 위험하므로 따로 센다. */
+export async function runJudgeEval(cases: JudgeCase[]) {
+  let pairs = 0, correct = 0, contradictions = 0, missed = 0, falseAlarms = 0, unanswered = 0;
+  const misses: { case: string; id: string; expected: Relation[]; got: string; reason: string }[] = [];
+  const t0 = Date.now();
+  for (const c of cases) {
+    const r = (await judgeRelations(c.candidate, c.existing)) ?? [];
+    for (const e of c.existing) {
+      pairs++;
+      const j = r.find(x => x.id === e.id);
+      const wantsContra = e.expected.includes('contradicts');
+      if (wantsContra) contradictions++;
+      if (!j) unanswered++;
+      if (j && e.expected.includes(j.relation)) {
+        correct++;
+        continue;
+      }
+      if (wantsContra) missed++;
+      else if (j?.relation === 'contradicts') falseAlarms++;
+      misses.push({ case: c.name, id: e.id, expected: e.expected, got: j?.relation ?? '(판정 없음)', reason: j?.reason ?? '' });
+    }
+  }
+  const accuracy = pairs ? correct / pairs : 0;
+  const missRate = contradictions ? missed / contradictions : 0;
+  return {
+    model: config.llmModel, cases: cases.length, pairs, accuracy, contradictions, missed_contradictions: missed, missed_contradiction_rate: missRate,
+    false_contradictions: falseAlarms, unanswered, seconds_per_case: Math.round((Date.now() - t0) / cases.length / 100) / 10,
+    pass: accuracy >= 0.85 && missRate <= 0.1, misses
+  };
+}
+
 async function main(argv: string[]) {
   const [cmd, sub, ...rest] = argv;
   const args = [sub ?? '', ...rest];
@@ -273,6 +316,16 @@ async function main(argv: string[]) {
       const r = await runEval(cases, p);
       console.log(JSON.stringify({ ...r, misses: r.misses.slice(0, 20) }, null, 2));
       console.log(r.pass ? '통과' : '미달 (기준: 상위 5개 85% 이상, 1위 60% 이상)');
+      if (!r.pass) process.exitCode = 2;
+      return;
+    }
+    case 'judge-eval': {
+      const file = sub || fail('평가 세트 파일이 필요하다');
+      if (!existsSync(file)) fail(`없음: ${file}`);
+      if (!judgeEnabled()) fail('LORE_LLM_URL이 비어 있다');
+      const r = await runJudgeEval(JSON.parse(readFileSync(file, 'utf8')) as JudgeCase[]);
+      console.log(JSON.stringify(r, null, 2));
+      console.log(r.pass ? '통과' : '미달 (기준: 정확도 85% 이상, 놓친 모순 10% 이하)');
       if (!r.pass) process.exitCode = 2;
       return;
     }

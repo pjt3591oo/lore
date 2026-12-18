@@ -5,7 +5,7 @@ import { db } from './db.js';
 import { config } from './config.js';
 import { authenticate, oauthEnabled } from './auth.js';
 import { catalog, getUnit, read, search } from './core/units.js';
-import { canReview, decide, getProposal, listProposals, propose, unitHistory } from './core/proposals.js';
+import { canReview, decide, getProposal, isOutdated, listProposals, propose, unitHistory } from './core/proposals.js';
 import { publishedPrompts, publishedSkills, skillZip } from './core/skills.js';
 import { connectionReport, usageSummary } from './core/usage.js';
 import { isAdmin, loadDomains, effectiveReadGroups, ownsDomain } from './core/access.js';
@@ -106,7 +106,9 @@ export function restApi(): Hono<Env> {
       base_version: body.base_version,
       sources: body.sources?.length ? body.sources : cur.sources
     });
-    if (r.status === 'pending' && ownsDomain(p, await loadDomains(), cur.domain) && !r.checks.security_review_required) {
+    const domains = await loadDomains();
+    // 다른 도메인으로 옮기는 수정은 옮길 도메인의 소유자이기도 해야 바로 반영한다
+    if (r.status === 'pending' && ownsDomain(p, domains, cur.domain) && ownsDomain(p, domains, body.unit.domain ?? cur.domain) && !r.checks.security_review_required) {
       const d = await decide(p, r.proposal_id, { decision: 'approve', note: '뷰 페이지에서 소유자가 직접 수정' });
       return c.json({ ...r, status: d.status, result_version: d.result_version });
     }
@@ -128,12 +130,24 @@ export function restApi(): Hono<Env> {
     const current = pr.target_id ? await getUnit(p, pr.target_id, pr.action === 'update' ? pr.base_version ?? undefined : undefined) : null;
     const after = pr.action === 'deprecate' ? { ...current, status: 'deprecated' } : { ...(current ?? {}), ...(pr.unit ?? {}) };
     const domains = await loadDomains();
-    return c.json({ proposal: pr, before: current ?? null, after, can_review: pr.status === 'pending' && canReview(p, domains, pr) });
+    // 자동 검사가 가리키는 단위의 제목과 요약(검토자가 나란히 비교한다)
+    const related: Record<string, { title: string; summary: string; status: string; domain: string }> = {};
+    for (const uid of new Set([...pr.checks.duplicates, ...pr.checks.conflicts, ...pr.checks.referenced_by, ...(pr.checks.judgments ?? []).map(j => j.id)])) {
+      const u = await getUnit(p, uid);
+      if (u) related[uid] = { title: u.title, summary: u.summary, status: u.status, domain: u.domain };
+    }
+    return c.json({ proposal: pr, before: current ?? null, after, related, outdated: isOutdated(pr), can_review: pr.status === 'pending' && canReview(p, domains, pr) });
   });
 
   api.post('/proposals/:id/decision', async c => {
     const body = z
-      .object({ decision: z.enum(['approve', 'approve_with_edits', 'reject']), note: z.string().optional(), edits: unitPatchSchema.optional() })
+      .object({
+        decision: z.enum(['approve', 'approve_with_edits', 'reject']),
+        note: z.string().optional(),
+        edits: unitPatchSchema.optional(),
+        supersede: z.array(z.string().regex(/^ku_/)).max(20).optional(),
+        acknowledge_conflicts: z.boolean().optional()
+      })
       .parse(await c.req.json());
     return c.json(await decide(P(c), c.req.param('id'), body));
   });

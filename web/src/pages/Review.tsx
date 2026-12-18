@@ -1,12 +1,13 @@
 // 검토 큐: 자동 검사 결과, 변경 전후 비교, 승인·수정 후 승인·반려. 새 지식 제안도 여기서 한다.
 import { useState, type ReactNode } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Badge, Box, Button, Card, Code, Dialog, Flex, Grid, Heading, Link, ScrollArea, SegmentedControl, Select, Table, Text, TextArea, TextField } from '@radix-ui/themes';
+import { Badge, Box, Button, Card, Checkbox, Code, Dialog, Flex, Grid, Heading, Link, ScrollArea, SegmentedControl, Select, Table, Text, TextArea, TextField } from '@radix-ui/themes';
 import { CheckIcon, Cross2Icon, Pencil1Icon, PlusIcon } from '@radix-ui/react-icons';
 import { api } from '../api';
 import { ACTION_LABEL, EmptyRow, ErrorBox, Field, Loadable, Muted, Notice, PageHeader, RLink, STATUS_LABEL, SectionTitle, StatusBadge, TYPE_LABEL, TypeBadge, actorText, fmtDate, useLoad } from '../ui';
 import { FieldDiff } from './UnitDetail';
 
+const RELATION_LABEL: Record<string, string> = { duplicate: '같은 대상', contradicts: '모순', related: '관련(모순 없음)', unrelated: '무관' };
 const STATUSES = ['pending', 'approved', 'auto_approved', 'rejected', 'all'];
 
 export function ReviewQueue() {
@@ -70,7 +71,7 @@ export function ReviewQueue() {
                   </Table.Cell>
                   <Table.Cell>{actorText(r.proposed_by)}</Table.Cell>
                   <Table.Cell>
-                    <CheckBadges checks={r.checks} />
+                    <CheckBadges checks={r.checks} outdated={r.outdated} />
                   </Table.Cell>
                   <Table.Cell className="nowrap">{fmtDate(r.created_at)}</Table.Cell>
                   <Table.Cell>
@@ -94,8 +95,10 @@ export function ReviewQueue() {
   );
 }
 
-function CheckBadges({ checks }: { checks: any }) {
-  const any = checks.duplicates?.length || checks.conflicts?.length || checks.sensitive?.length || checks.security_review_required || checks.auto_approvable;
+function CheckBadges({ checks, outdated }: { checks: any; outdated?: boolean }) {
+  const any =
+    outdated || checks.duplicates?.length || checks.conflicts?.length || checks.pending?.length || checks.warnings?.length || checks.referenced_by?.length ||
+    checks.sensitive?.length || checks.security_review_required || checks.auto_approvable;
   if (!any)
     return (
       <Badge color="green" variant="soft">
@@ -106,6 +109,11 @@ function CheckBadges({ checks }: { checks: any }) {
     <Flex gap="1" wrap="wrap">
       {checks.duplicates?.length > 0 && <Badge color="amber">중복 후보 {checks.duplicates.length}</Badge>}
       {checks.conflicts?.length > 0 && <Badge color="amber">충돌 후보 {checks.conflicts.length}</Badge>}
+      {checks.judgments?.some((j: any) => j.relation === 'contradicts') && <Badge color="red">모순 판정</Badge>}
+      {checks.pending?.length > 0 && <Badge color="amber">대기 중인 다른 제안 {checks.pending.length}</Badge>}
+      {checks.referenced_by?.length > 0 && <Badge color="amber">참조하는 단위 {checks.referenced_by.length}</Badge>}
+      {checks.warnings?.length > 0 && <Badge color="amber">확인할 점 {checks.warnings.length}</Badge>}
+      {outdated && <Badge color="red">기준 버전 지남</Badge>}
       {checks.sensitive?.length > 0 && <Badge color="red">민감정보</Badge>}
       {checks.security_review_required && <Badge color="red">보안 검토</Badge>}
       {checks.auto_approvable && <Badge color="gray">자동 승인 대상</Badge>}
@@ -137,12 +145,18 @@ export function ReviewDetail() {
   const [editing, setEditing] = useState(false);
   const [edits, setEdits] = useState<Record<string, string>>({});
   const [err, setErr] = useState<Error | null>(null);
+  const [supersede, setSupersede] = useState<string[]>([]);
+  const [ack, setAck] = useState(false);
 
   const decide = async (decision: string) => {
     setErr(null);
     try {
       const body: any = { decision, note };
       if (decision === 'approve_with_edits') body.edits = edits;
+      if (decision !== 'reject') {
+        if (supersede.length) body.supersede = supersede;
+        if (ack) body.acknowledge_conflicts = true;
+      }
       const r = await api(`/proposals/${id}/decision`, { method: 'POST', body });
       if (r.unit_id && decision !== 'reject') nav(`/units/${r.unit_id}`);
       else d.reload();
@@ -156,6 +170,43 @@ export function ReviewDetail() {
       {(r: any) => {
         const p = r.proposal;
         const editable = ['title', 'summary', 'body'];
+        const candidates: string[] = [...new Set<string>([...p.checks.duplicates, ...p.checks.conflicts])];
+        // 신규 제안에 후보가 남아 있으면 대체하거나 모순이 없음을 확인해야 승인할 수 있다
+        const canSupersede = r.can_review && p.action !== 'deprecate';
+        const openCandidates = candidates.filter(x => r.related?.[x]?.status === 'active' && !supersede.includes(x));
+        const needAck = p.action === 'create' && openCandidates.length > 0;
+        const judgment = (x: string) => (p.checks.judgments ?? []).find((j: any) => j.id === x);
+        const dismissed = (p.checks.judgments ?? []).filter((j: any) => !candidates.includes(j.id));
+        const candidateList = (ids: string[]) => (
+          <Flex direction="column" gap="2" mt="1">
+            {ids.map(x => (
+              <Box key={x}>
+                <RLink to={`/units/${x}`}>{r.related?.[x]?.title ?? x}</RLink>
+                {r.related?.[x] && r.related[x].status !== 'active' && <Muted size="1"> ({STATUS_LABEL[r.related[x].status] ?? r.related[x].status})</Muted>}
+                {judgment(x) && (
+                  <Text as="div" size="1" mt="1">
+                    <Badge color={judgment(x).relation === 'contradicts' ? 'red' : 'amber'} mr="1">
+                      {RELATION_LABEL[judgment(x).relation] ?? judgment(x).relation}
+                    </Badge>
+                    {judgment(x).reason}
+                  </Text>
+                )}
+                {r.related?.[x]?.summary && (
+                  <Text as="div" size="1" color="gray">
+                    {r.related[x].summary}
+                  </Text>
+                )}
+                {canSupersede && r.related?.[x]?.status === 'active' && (
+                  <Text as="label" size="1">
+                    <Flex gap="2" align="center" mt="1">
+                      <Checkbox size="1" checked={supersede.includes(x)} onCheckedChange={v => setSupersede(s => (v === true ? [...s, x] : s.filter(y => y !== x)))} />이 제안으로 대체한다
+                    </Flex>
+                  </Text>
+                )}
+              </Box>
+            ))}
+          </Flex>
+        );
         return (
           <article>
             <Flex gap="2" align="center" mb="2" wrap="wrap">
@@ -207,12 +258,62 @@ export function ReviewDetail() {
                     자동 검사
                   </Text>
                   <Flex direction="column" gap="3">
+                    {r.outdated && (
+                      <CheckRow ok={false} label="기준 버전 지남">
+                        <Text size="1" color="red">
+                          제안 뒤에 대상 단위가 바뀌었다. 승인할 수 없으니 반려하고 최신 버전으로 다시 제안받는다.
+                        </Text>
+                      </CheckRow>
+                    )}
                     <CheckRow ok={!p.checks.duplicates.length} label="중복 후보">
-                      {p.checks.duplicates.length ? p.checks.duplicates.map((x: string) => <RLink key={x} to={`/units/${x}`}>{x} </RLink>) : <Muted size="1">없음</Muted>}
+                      {p.checks.duplicates.length ? candidateList(p.checks.duplicates) : <Muted size="1">없음</Muted>}
                     </CheckRow>
                     <CheckRow ok={!p.checks.conflicts.length} label="충돌 후보">
-                      {p.checks.conflicts.length ? p.checks.conflicts.map((x: string) => <RLink key={x} to={`/units/${x}`}>{x} </RLink>) : <Muted size="1">없음</Muted>}
+                      {p.checks.conflicts.length ? candidateList(p.checks.conflicts) : <Muted size="1">없음</Muted>}
                     </CheckRow>
+                    {dismissed.length > 0 && (
+                      <CheckRow ok label="판정에서 제외한 후보">
+                        <Flex direction="column" gap="1">
+                          {dismissed.map((j: any) => (
+                            <Text as="div" size="1" key={j.id}>
+                              <RLink to={`/units/${j.id}`}>{r.related?.[j.id]?.title ?? j.id}</RLink> <Muted size="1">{RELATION_LABEL[j.relation] ?? j.relation}</Muted>
+                            </Text>
+                          ))}
+                        </Flex>
+                      </CheckRow>
+                    )}
+                    {p.checks.judged_by && <Muted size="1">관계 판정: {p.checks.judged_by}. 판정은 참고 자료이고 결정은 검토자가 한다.</Muted>}
+                    {p.checks.pending.length > 0 && (
+                      <CheckRow ok={false} label="대기 중인 다른 제안">
+                        <Flex direction="column">
+                          {p.checks.pending.map((x: string) => (
+                            <RLink key={x} to={`/review/${x}`}>
+                              {x}
+                            </RLink>
+                          ))}
+                        </Flex>
+                      </CheckRow>
+                    )}
+                    {p.checks.referenced_by.length > 0 && (
+                      <CheckRow ok={false} label="이 단위를 참조하는 현행 단위">
+                        <Flex direction="column">
+                          {p.checks.referenced_by.map((x: string) => (
+                            <RLink key={x} to={`/units/${x}`}>
+                              {r.related?.[x]?.title ?? x}
+                            </RLink>
+                          ))}
+                        </Flex>
+                      </CheckRow>
+                    )}
+                    {p.checks.warnings.length > 0 && (
+                      <CheckRow ok={false} label="확인할 점">
+                        {p.checks.warnings.map((w: string, i: number) => (
+                          <Text as="div" key={i} size="1">
+                            {w}
+                          </Text>
+                        ))}
+                      </CheckRow>
+                    )}
                     <CheckRow ok={!p.checks.sensitive.length} label="민감정보 패턴">
                       {p.checks.sensitive.length ? (
                         <Flex gap="1" wrap="wrap">
@@ -245,8 +346,16 @@ export function ReviewDetail() {
                       <Field label="검토 메모">
                         <TextField.Root value={note} onChange={e => setNote(e.target.value)} placeholder="선택" />
                       </Field>
-                      <Button onClick={() => decide('approve')}>
-                        <CheckIcon /> 승인
+                      {needAck && (
+                        <Text as="label" size="2">
+                          <Flex gap="2" align="start">
+                            <Checkbox mt="1" checked={ack} onCheckedChange={v => setAck(v === true)} />
+                            <Text>대체하지 않는 후보 {openCandidates.length}건과 내용이 모순되지 않음을 확인했다</Text>
+                          </Flex>
+                        </Text>
+                      )}
+                      <Button disabled={r.outdated || (needAck && !ack)} onClick={() => decide('approve')}>
+                        <CheckIcon /> 승인{supersede.length > 0 && ` (${supersede.length}건 대체)`}
                       </Button>
                       <Button variant="soft" onClick={() => setEditing(e => !e)}>
                         <Pencil1Icon /> {editing ? '수정 닫기' : '수정 후 승인…'}
@@ -274,7 +383,7 @@ export function ReviewDetail() {
                     </Field>
                   ))}
                   <Flex justify="end">
-                    <Button disabled={!Object.keys(edits).length} onClick={() => decide('approve_with_edits')}>
+                    <Button disabled={!Object.keys(edits).length || r.outdated || (needAck && !ack)} onClick={() => decide('approve_with_edits')}>
                       수정 후 승인
                     </Button>
                   </Flex>

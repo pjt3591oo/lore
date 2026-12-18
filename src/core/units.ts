@@ -31,8 +31,10 @@ export function reviewInterval(type: UnitType, explicit: number | null): number 
   return explicit ?? DEFAULT_REVIEW_INTERVAL[type] ?? null;
 }
 
-export function isStale(u: { type: UnitType; status: string; reviewed_at: string; review_interval_days: number | null }, today = new Date()): boolean {
+export function isStale(u: { type: UnitType; status: string; reviewed_at: string; review_interval_days: number | null; valid_until?: string | null }, today = new Date()): boolean {
   if (u.status !== 'active') return false;
+  // 유효 기간이 끝났는데 현행으로 남은 단위
+  if (u.valid_until && u.valid_until < today.toISOString().slice(0, 10)) return true;
   const days = reviewInterval(u.type, u.review_interval_days);
   if (!days) return false;
   const due = new Date(u.reviewed_at + 'T00:00:00Z').getTime() + days * 86_400_000;
@@ -143,7 +145,7 @@ export async function catalog(p: Principal, opts: { domain?: string; type?: Unit
     params.push(pageSize + 1, offset);
     const rows = (
       await db().query(
-        `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, extra
+        `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, valid_until, extra
            FROM units u WHERE ${where} ORDER BY title, id LIMIT $${params.length - 1} OFFSET $${params.length}`,
         params
       )
@@ -257,7 +259,7 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
   const rows = page.length
     ? (
         await db().query(
-          `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, version, updated_at FROM units WHERE id = ANY($1)`,
+          `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, valid_until, superseded_by, version, updated_at FROM units WHERE id = ANY($1)`,
           [page.map(([id]) => id)]
         )
       ).rows
@@ -273,6 +275,7 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
       summary: r.summary,
       domain: r.domain,
       status: r.status,
+      ...(r.superseded_by ? { superseded_by: r.superseded_by } : {}),
       stale: isStale(r),
       score: Math.round((s / maxScore) * 1000) / 1000,
       version: r.version,

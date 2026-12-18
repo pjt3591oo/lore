@@ -26,7 +26,9 @@ export const USAGE_RULES = [
   '기본 검색은 active 상태만 돌려준다. stale: true인 단위는 재검토 기한이 지났으니 사용자에게 알린다.',
   'superseded 단위를 읽으면 superseded_by의 단위를 대신 읽는다.',
   '지식이 없거나 틀렸으면 직접 고치지 말고 lore_propose로 변경 이유와 출처를 붙여 제안한다. update에는 읽은 version을 base_version으로 넣는다.',
-  'lore_propose가 중복·충돌 후보를 돌려주면 사용자에게 알린다.',
+  '새 지식을 제안하기 전에 lore_search로 같은 대상을 다루는 단위가 있는지 찾는다. 있으면 create로 새로 만들지 말고 그 단위를 update한다. 같은 대상이 두 단위로 나뉘면 내용이 서로 어긋난다.',
+  'body를 고치면 summary도 함께 맞춘다. 검색 결과에는 summary만 실린다.',
+  'lore_propose가 중복·충돌 후보(checks.duplicates, checks.conflicts), 대기 중인 다른 제안(checks.pending), 확인할 점(checks.warnings)을 돌려주면 사용자에게 알린다.',
   "스킬과 프롬프트 목록은 lore_catalog에 type: 'skill' 또는 'prompt'를 주어 얻고, lore_skill_get과 lore_prompt_get으로 쓴다."
 ];
 

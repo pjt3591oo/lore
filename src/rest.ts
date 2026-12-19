@@ -8,7 +8,7 @@ import { catalog, getUnit, read, search } from './core/units.js';
 import { canReview, decide, getProposal, isOutdated, listProposals, propose, unitHistory } from './core/proposals.js';
 import { publishedPrompts, publishedSkills, skillZip } from './core/skills.js';
 import { connectionReport, usageSummary } from './core/usage.js';
-import { isAdmin, loadDomains, effectiveReadGroups, ownsDomain } from './core/access.js';
+import { canReadGroups, isAdmin, loadDomains, effectiveReadGroups, ownsDomain } from './core/access.js';
 import { issueToken, listTokens, revokeToken, upsertPrincipal } from './core/tokens.js';
 import { actorOf, audit } from './core/audit.js';
 import { proposeInputSchema, unitPatchSchema } from './core/schema.js';
@@ -23,6 +23,8 @@ export function restApi(): Hono<Env> {
 
   api.onError((e, c) => {
     if (e instanceof LoreError) return c.json({ error: e.toJSON() }, STATUS[e.code] as any);
+    // 깨진 JSON이나 빈 본문
+    if (e instanceof SyntaxError) return c.json({ error: { code: 'invalid_argument', message: '요청 본문이 올바른 JSON이 아니다.', hint: '' } }, 400);
     if (e instanceof z.ZodError) return c.json({ error: { code: 'invalid_argument', message: e.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; '), hint: '' } }, 400);
     console.error('[api]', e);
     return c.json({ error: { code: 'internal', message: 'internal error', hint: '' } }, 500);
@@ -44,6 +46,10 @@ export function restApi(): Hono<Env> {
   });
 
   const P = (c: Context<Env>) => c.get('principal');
+  /** 쓰기 요청은 제안 범위(propose)가 있는 토큰만 한다. 읽기 전용 토큰은 REST로도 읽기만 한다. */
+  const requireWrite = (p: Principal) => {
+    if (!p.scopes.includes('propose')) throw new LoreError('forbidden', '읽기 전용 토큰으로는 할 수 없다.', '제안 범위(propose)가 있는 토큰으로 로그인한다.');
+  };
   const requireAdmin = (p: Principal) => {
     if (!isAdmin(p)) throw new LoreError('forbidden', '관리자만 할 수 있다.', '');
   };
@@ -98,7 +104,7 @@ export function restApi(): Hono<Env> {
     const body = z.object({ unit: unitPatchSchema, reason: z.string().min(1), base_version: z.number().int(), sources: proposeInputSchema.shape.sources }).parse(await c.req.json());
     const cur = await getUnit(p, c.req.param('id'));
     if (!cur) throw new LoreError('not_found', '단위를 찾을 수 없다.', '');
-    const r = await propose({ ...p, scopes: [...new Set([...p.scopes, 'propose' as const])] }, {
+    const r = await propose(p, {
       action: 'update',
       target_id: cur.id,
       unit: body.unit,
@@ -120,7 +126,7 @@ export function restApi(): Hono<Env> {
 
   api.post('/proposals', async c => {
     const p = P(c);
-    return c.json(await propose({ ...p, scopes: [...new Set([...p.scopes, 'propose' as const])] }, proposeInputSchema.parse(await c.req.json())));
+    return c.json(await propose(p, proposeInputSchema.parse(await c.req.json())));
   });
 
   api.get('/proposals/:id', async c => {
@@ -149,6 +155,7 @@ export function restApi(): Hono<Env> {
         acknowledge_conflicts: z.boolean().optional()
       })
       .parse(await c.req.json());
+    requireWrite(P(c));
     return c.json(await decide(P(c), c.req.param('id'), body));
   });
 
@@ -181,18 +188,25 @@ export function restApi(): Hono<Env> {
   });
 
   // ── 사용 로그 ──
-  api.get('/usage', async c => c.json(await usageSummary(P(c), Number(c.req.query('days') ?? 30))));
+  api.get('/usage', async c => {
+    const days = z.coerce.number().int().min(1).max(365).parse(c.req.query('days') ?? 30);
+    return c.json(await usageSummary(P(c), days));
+  });
   api.get('/connections', async c => c.json(await connectionReport()));
 
   // ── 설정 ──
   api.get('/domains', async c => {
+    const p = P(c);
     const domains = await loadDomains();
     const eff = effectiveReadGroups(domains);
-    return c.json(domains.map(d => ({ ...d, effective_read_groups: eff.get(d.path) })));
+    // 읽을 수 없는 도메인은 이름과 설명도 보이지 않는다(소유한 도메인은 설정을 위해 보인다)
+    const visible = domains.filter(d => canReadGroups(p, eff.get(d.path)!) || ownsDomain(p, domains, d.path));
+    return c.json(visible.map(d => ({ ...d, effective_read_groups: eff.get(d.path) })));
   });
 
   api.post('/domains', async c => {
     const p = P(c);
+    requireWrite(p);
     const b = z
       .object({ path: z.string().regex(/^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/), owner: z.string().min(1), read_groups: z.array(z.string()).nullable().optional(), description: z.string().optional() })
       .parse(await c.req.json());
@@ -218,6 +232,7 @@ export function restApi(): Hono<Env> {
   api.put('/principals/:name', async c => {
     const p = P(c);
     requireAdmin(p);
+    requireWrite(p);
     const b = z.object({ groups: z.array(z.string()) }).parse(await c.req.json());
     await upsertPrincipal(c.req.param('name'), b.groups);
     await audit(null, actorOf(p), 'principal_groups', c.req.param('name'), b);
@@ -232,6 +247,8 @@ export function restApi(): Hono<Env> {
   api.post('/tokens', async c => {
     const p = P(c);
     const b = z.object({ label: z.string().min(1), scopes: z.array(z.enum(['read', 'propose'])).min(1), user: z.string().optional() }).parse(await c.req.json());
+    // 가진 범위보다 넓은 토큰은 만들 수 없다(읽기 전용 토큰으로 제안 토큰을 만드는 것을 막는다)
+    if (b.scopes.some(s => !p.scopes.includes(s))) throw new LoreError('forbidden', '지금 토큰에 없는 범위는 발급할 수 없다.', '');
     const user = b.user && b.user !== p.user ? (requireAdmin(p), b.user) : p.user;
     const t = await issueToken(user, b.label, b.scopes);
     await audit(null, actorOf(p), 'token_issue', t.id, { user, scopes: b.scopes });

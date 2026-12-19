@@ -2,8 +2,34 @@
 import { db } from '../db.js';
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
 import { enqueue } from './audit.js';
+import { lookup } from 'node:dns/promises';
+import { BlockList } from 'node:net';
 
-type Handler = (payload: any) => Promise<void>;
+// 출처 주소는 제안자가 적은 값이다. 서버가 대신 열어 보므로 서버 자신과 클라우드 메타데이터 주소는 열지 않는다.
+const neverFetch = new BlockList();
+neverFetch.addSubnet('127.0.0.0', 8);
+neverFetch.addSubnet('169.254.0.0', 16);
+neverFetch.addSubnet('0.0.0.0', 8);
+neverFetch.addAddress('::1', 'ipv6');
+neverFetch.addAddress('::', 'ipv6');
+neverFetch.addSubnet('fe80::', 10, 'ipv6');
+
+/** 링크 검사로 열어도 되는 주소인지: http(s)이고, 서버 자신이나 링크 로컬 주소로 풀리지 않는다. */
+export async function checkableUrl(url: string): Promise<boolean> {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const addrs = await lookup(u.hostname.replace(/^\[|\]$/g, ''), { all: true });
+    return addrs.length > 0 && addrs.every(a => !neverFetch.check(a.address.replace(/^::ffff:/, ''), a.address.includes(':') && !a.address.startsWith('::ffff:') ? 'ipv6' : 'ipv4'));
+  } catch {
+    return false;
+  }
+}
+
+type Handler = (payload: any, jobId: number) => Promise<void>;
+
+/** running인 채 이만큼 소식이 없으면 작업자가 죽은 것으로 본다 */
+const STALE_RUNNING_MINUTES = 30;
 
 const handlers: Record<string, Handler> = {
   async embed({ unit_id }: { unit_id: string }) {
@@ -14,14 +40,18 @@ const handlers: Record<string, Handler> = {
     await db().query('UPDATE units SET embedding = $2::vector, embedded_version = $3 WHERE id = $1 AND version = $3', [u.id, toVectorLiteral(v!), u.version]);
   },
 
-  async check_sources() {
+  async check_sources(_payload: unknown, jobId: number) {
     const urls = (await db().query<{ url: string }>(`SELECT DISTINCT s->>'url' AS url FROM units, jsonb_array_elements(sources) s WHERE status = 'active'`)).rows;
     for (const { url } of urls) {
+      // 주소가 많으면 오래 걸린다. 살아 있음을 알려 멈춘 작업으로 오해받지 않게 한다.
+      await db().query('UPDATE jobs SET updated_at = now() WHERE id = $1', [jobId]);
+      if (!(await checkableUrl(url))) continue;
       let ok = false;
       let status: number | null = null;
       try {
-        let res = await fetch(url, { method: 'HEAD', redirect: 'follow', signal: AbortSignal.timeout(10_000) });
-        if (res.status === 405 || res.status === 403) res = await fetch(url, { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(10_000) });
+        // 리다이렉트는 따라가지 않는다(검사하지 않은 주소로 넘어갈 수 있다). 3xx는 살아 있는 링크로 본다.
+        let res = await fetch(url, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(10_000) });
+        if (res.status === 405 || res.status === 403) res = await fetch(url, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(10_000) });
         status = res.status;
         ok = res.status < 400;
       } catch {}
@@ -48,7 +78,7 @@ export async function runOneJob(): Promise<boolean> {
   try {
     const h = handlers[job.kind];
     if (!h) throw new Error(`unknown job kind ${job.kind}`);
-    await h(job.payload);
+    await h(job.payload, job.id);
     await db().query(`UPDATE jobs SET status = 'done', updated_at = now() WHERE id = $1`, [job.id]);
   } catch (e) {
     const retry = job.attempts < 5;
@@ -60,7 +90,33 @@ export async function runOneJob(): Promise<boolean> {
   return true;
 }
 
+/**
+ * 큐를 돌보는 일: 작업자가 죽어 running에 멈춘 작업을 되돌리고, 임베딩이 끝내 실패했거나 빠진 단위를 다시 넣고,
+ * 출처 링크 검사가 끊겼으면 다시 잇는다. 작업자가 주기적으로 부른다.
+ */
+export async function repairJobs(): Promise<void> {
+  await db().query(
+    `UPDATE jobs SET status = CASE WHEN attempts >= 5 THEN 'failed' ELSE 'queued' END, last_error = '작업자가 중단됨', run_after = now(), updated_at = now()
+      WHERE status = 'running' AND updated_at < now() - ($1 || ' minutes')::interval`,
+    [String(STALE_RUNNING_MINUTES)]
+  );
+  if (embeddingsEnabled()) {
+    await db().query(
+      `INSERT INTO jobs (kind, payload)
+       SELECT 'embed', jsonb_build_object('unit_id', u.id) FROM units u
+        WHERE u.embedded_version IS DISTINCT FROM u.version
+          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'embed' AND j.status IN ('queued','running') AND j.payload->>'unit_id' = u.id)`
+    );
+  }
+}
+
+async function ensureSourceCheck(): Promise<void> {
+  const n = (await db().query(`SELECT count(*) FROM jobs WHERE kind = 'check_sources' AND status IN ('queued','running')`)).rows[0].count;
+  if (Number(n) === 0) await enqueue(null, 'check_sources', {}, 60_000);
+}
+
 export async function drainJobs(max = 1000): Promise<number> {
+  await repairJobs();
   let n = 0;
   while (n < max && (await runOneJob())) n++;
   return n;
@@ -68,9 +124,15 @@ export async function drainJobs(max = 1000): Promise<number> {
 
 export function startWorker(intervalMs = 1000): () => void {
   let stopped = false;
+  let lastRepair = 0;
   const loop = async () => {
     while (!stopped) {
       try {
+        if (Date.now() - lastRepair > 5 * 60_000) {
+          lastRepair = Date.now();
+          await repairJobs();
+          await ensureSourceCheck();
+        }
         if (!(await runOneJob())) await new Promise(r => setTimeout(r, intervalMs));
       } catch (e) {
         console.error('[jobs]', (e as Error).message);
@@ -79,9 +141,7 @@ export function startWorker(intervalMs = 1000): () => void {
     }
   };
   void (async () => {
-    // 출처 링크 검사는 하루 한 번. 대기 중인 게 없으면 하나 넣는다.
-    const n = (await db().query(`SELECT count(*) FROM jobs WHERE kind = 'check_sources' AND status IN ('queued','running')`)).rows[0].count;
-    if (Number(n) === 0) await enqueue(null, 'check_sources', {}, 60_000);
+    // 출처 링크 검사는 하루 한 번. 대기 중인 게 없으면 loop가 하나 넣는다.
     void loop();
   })().catch(e => console.error('[jobs] start failed', e));
   return () => {

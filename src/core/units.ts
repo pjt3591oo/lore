@@ -3,6 +3,7 @@ import { db } from '../db.js';
 import { config } from '../config.js';
 import { embed, embeddingsEnabled, toVectorLiteral } from './embed.js';
 import { effectiveReadGroups, loadDomains, readableDomains } from './access.js';
+import { cleanInput } from './util.js';
 import {
   DEFAULT_REVIEW_INTERVAL,
   EXTRA_FIELDS,
@@ -103,6 +104,7 @@ export interface CatalogResult {
 }
 
 export async function catalog(p: Principal, opts: { domain?: string; type?: UnitType; cursor?: string }): Promise<CatalogResult> {
+  opts = cleanInput(opts);
   const readable = await readableDomains(p);
   const all = await loadDomains();
   const domainsReadable = all.filter(d => readable.includes(d.path));
@@ -186,7 +188,8 @@ export function tokenize(q: string): string[] {
 }
 
 export async function search(p: Principal, opts: SearchOptions): Promise<SearchResult> {
-  const query = opts.query.trim();
+  opts = cleanInput(opts);
+  const query = opts.query.trim().slice(0, 1000);
   if (!query) throw new LoreError('invalid_argument', 'query가 비어 있다.', '찾을 내용을 문장이나 키워드로 넣는다.');
   const limit = opts.limit ?? SEARCH_DEFAULT_LIMIT;
   if (!Number.isInteger(limit) || limit < 1 || limit > SEARCH_MAX_LIMIT) {
@@ -208,7 +211,8 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
   }
 
   // 키워드: pg_bigm 2-gram 색인. 토큰 적중 비율과 제목 유사도로 순위를 매긴다.
-  const tokens = tokenize(query);
+  // 문장 부호뿐인 질의('???', '(')는 토큰이 없다. 그때는 질의 전체를 한 토큰으로 쓴다.
+  const tokens = tokenize(query).length ? tokenize(query) : [query.toLowerCase()];
   const kwParams = [...params, tokens, query.toLowerCase()];
   const tp = `$${kwParams.length - 1}`;
   const qp = `$${kwParams.length}`;
@@ -315,7 +319,7 @@ export async function getUnit(p: Principal, id: string, version?: number): Promi
 }
 
 export async function read(p: Principal, opts: { ids: string[]; include_links?: boolean; version?: number }): Promise<ReadResult> {
-  const ids = [...new Set(opts.ids)];
+  const ids = [...new Set(cleanInput(opts.ids))];
   if (ids.length === 0) throw new LoreError('invalid_argument', 'ids가 비어 있다.', 'lore_search 결과의 id를 넣는다.');
   if (ids.length > READ_MAX_IDS) throw new LoreError('too_many_ids', `ids는 최대 ${READ_MAX_IDS}개다.`, '필요한 단위만 나눠서 읽는다.');
   if (opts.version && ids.length !== 1) throw new LoreError('invalid_argument', 'version은 id 하나와 함께 쓴다.', '');

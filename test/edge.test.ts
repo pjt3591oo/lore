@@ -234,7 +234,8 @@ describe('이름, 유형, 대체 관계', () => {
     for (let i = 1; i <= 14; i++) await make(`빌드 서버 ${String(i).padStart(2, '0')}번 담당 규칙`, `빌드 서버 ${i}번의 담당은 ${i}조다.`);
     const p = await call(eng, 'lore_propose', rule('빌드 서버 15번 담당 규칙', '빌드 서버 15번의 담당은 15조다.'));
     assert.ok(p.data.checks.duplicates.length <= 10 && p.data.checks.conflicts.length <= 10, JSON.stringify(p.data.checks));
-    assert.ok(p.data.checks.duplicates.length >= 5);
+    // 모순 판정 모델이 켜져 있으면 번호만 다른 제목은 후보에서 빠진다
+    if (!p.data.checks.judgments) assert.ok(p.data.checks.duplicates.length >= 5);
     await decide(engTok, p.data.proposal_id, { decision: 'reject' });
   });
 });

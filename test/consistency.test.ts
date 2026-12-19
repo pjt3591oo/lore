@@ -201,7 +201,7 @@ describe('검토 권한과 수정 후 승인', () => {
     assert.equal(still.version, fin.version);
     // 원래 도메인 소유자는 반려할 수 있다
     cli(env, 'user', 'set', 'dave', '--groups', 'finance-team');
-    const dave = issue(env, 'dave');
+    const dave = issue(env, 'dave', 'read,propose');
     const q = (await api(port, dave, '/proposals?status=pending')).json.find((x: any) => x.id === mv.data.proposal_id);
     assert.equal(q.can_review, true);
     assert.equal((await decide(dave, mv.data.proposal_id, { decision: 'reject' })).json.status, 'rejected');

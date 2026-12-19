@@ -241,7 +241,7 @@ describe('2단계: 쓰기와 검토', () => {
     const id = s.data.results[0].id;
     const fin = cli(env, 'user', 'set', 'dave', '--groups', 'finance-team');
     assert.match(fin, /dave/);
-    const daveTok = issue(env, 'dave');
+    const daveTok = issue(env, 'dave', 'read,propose');
     const e = await api(port, daveTok, `/units/${id}/edit`, { method: 'POST', body: { unit: { body: '매월 영업일 7일차에 마감하고 10일차에 보고한다. 마감 후 수정은 재무팀장 승인.' }, reason: '문장 정리', base_version: 1 } });
     assert.equal(e.json.status, 'approved');
     const h = await api(port, daveTok, `/units/${id}/history`);

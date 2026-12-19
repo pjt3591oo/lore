@@ -240,9 +240,13 @@ export function ReviewDetail() {
                   <Flex direction="column" gap="1" mt="2">
                     {p.sources.map((s: any, i: number) => (
                       <Text key={i} size="2">
-                        <Link href={s.url} target="_blank" rel="noreferrer noopener">
-                          {s.title}
-                        </Link>{' '}
+                        {/^https?:/i.test(s.url) ? (
+                          <Link href={s.url} target="_blank" rel="noreferrer noopener">
+                            {s.title}
+                          </Link>
+                        ) : (
+                          <span>{s.title} ({s.url})</span>
+                        )}{' '}
                         <Text color="gray">{s.checked_at}</Text>
                       </Text>
                     ))}

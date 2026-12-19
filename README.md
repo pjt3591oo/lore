@@ -115,6 +115,8 @@ docker compose --profile app up -d --build
 | `LORE_EMBED_URL`, `LORE_EMBED_MODEL` | `http://localhost:11434`, `bge-m3` | 임베딩 서버. `none`이면 키워드 검색만 |
 | `LORE_LLM_URL`, `LORE_LLM_MODEL` | (없음), `qwen4-35b-a3b-compact` | 모순 판정 LLM(OpenAI 호환 `/v1/chat/completions`). 비우면 제목·임베딩 유사도로만 중복·충돌 후보를 찾는다 |
 | `LORE_LLM_API_KEY`, `LORE_LLM_TIMEOUT_MS` | (없음), `60000` | LLM 서버가 키를 요구할 때의 키, 판정 호출 제한 시간 |
+| `LORE_MAX_PENDING_PER_USER` | `50` | 한 사용자가 검토 대기로 쌓을 수 있는 제안 수. 넘으면 `rate_limited` |
+| `LORE_DB_POOL` | `10` | DB 연결 풀 크기 |
 | `LORE_MIN_VECTOR_SIM` | `0.5` | 벡터 검색 결과로 인정할 최소 코사인 유사도 |
 | `LORE_OAUTH_ISSUER` | (없음) | 인가 서버 issuer. 비우면 개인 액세스 토큰만 받는다 |
 | `LORE_OAUTH_AUDIENCE`, `LORE_OAUTH_GROUPS_CLAIM` | `lore`, `groups` | JWT 검증 기준 |

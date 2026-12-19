@@ -1,6 +1,6 @@
 // 사용 로그: 도구 호출, 결과 0건 검색어, 자주 읽히는 단위, 재검토 기한이 지난 단위, 연결 기록.
 import { db } from '../db.js';
-import { readableDomains } from './access.js';
+import { isAdmin, readableDomains } from './access.js';
 import { isStale } from './units.js';
 import type { Principal } from './types.js';
 
@@ -33,6 +33,8 @@ export async function logConnection(e: Record<string, unknown>): Promise<void> {
 
 export async function usageSummary(p: Principal, days = 30) {
   const readable = await readableDomains(p);
+  // 검색어에는 찾는 사람의 사정이 담긴다. 개별 호출과 검색어는 본인 것만, 관리자는 전체를 본다.
+  const who = isAdmin(p) ? null : p.user;
   const q = <T extends Record<string, any>>(sql: string, params: unknown[] = []) => db().query<T>(sql, params).then(r => r.rows);
   const [byTool, byClient, zero, topUnits, staleRows, recent, skillUse] = await Promise.all([
     q(`SELECT tool, count(*)::int n, count(*) FILTER (WHERE error_code IS NOT NULL)::int errors, round(avg(duration_ms))::int avg_ms
@@ -41,12 +43,13 @@ export async function usageSummary(p: Principal, days = 30) {
          FROM tool_calls WHERE at > now() - ($1 || ' days')::interval GROUP BY 1 ORDER BY n DESC`, [String(days)]),
     q(`SELECT args->>'query' query, args->>'type' type, args->>'domain' domain, user_name, client, count(*)::int n, max(at) last_at
          FROM tool_calls WHERE tool = 'lore_search' AND result_count = 0 AND at > now() - ($1 || ' days')::interval
-         GROUP BY 1,2,3,4,5 ORDER BY n DESC, last_at DESC LIMIT 50`, [String(days)]),
+          AND ($2::text IS NULL OR user_name = $2)
+         GROUP BY 1,2,3,4,5 ORDER BY n DESC, last_at DESC LIMIT 50`, [String(days), who]),
     q(`SELECT u.id, u.title, u.domain, count(*)::int reads FROM tool_calls t, unnest(t.unit_ids) uid JOIN units u ON u.id = uid
          WHERE t.tool = 'lore_read' AND t.at > now() - ($1 || ' days')::interval AND u.domain = ANY($2)
          GROUP BY u.id, u.title, u.domain ORDER BY reads DESC LIMIT 20`, [String(days), readable]),
     q(`SELECT id, type, title, domain, owner, status, reviewed_at, review_interval_days FROM units WHERE status = 'active' AND domain = ANY($1)`, [readable]),
-    q(`SELECT at, user_name, client, tool, args, result_count, error_code, duration_ms FROM tool_calls ORDER BY at DESC LIMIT 100`),
+    q(`SELECT at, user_name, client, tool, args, result_count, error_code, duration_ms FROM tool_calls WHERE ($1::text IS NULL OR user_name = $1) ORDER BY at DESC LIMIT 100`, [who]),
     q(`SELECT coalesce(args->>'name','') AS name, tool, coalesce(client,'(unknown)') client, count(*)::int n
          FROM tool_calls WHERE tool IN ('lore_skill_get','lore_prompt_get','skills/get','prompts/get') AND at > now() - ($1 || ' days')::interval
          GROUP BY 1,2,3 ORDER BY n DESC`, [String(days)])

@@ -134,7 +134,7 @@ docker compose --profile app up -d --build
 | `domain add <경로> --owner <사용자·그룹> [--read g1,g2] [--desc 설명]` | 도메인 생성·수정. `--read`를 비우면 상위 권한 상속 |
 | `user set <이름> --groups g1,g2` | 개인 액세스 토큰 사용자의 권한 그룹 지정 |
 | `token issue --user <u> [--scopes read,propose]` / `token list` / `token revoke <id>` | 90일짜리 개인 액세스 토큰 |
-| `import <폴더> [--owner <기본 소유자>]` | frontmatter 마크다운과 스킬 폴더(SKILL.md) 가져오기. 같은 단위는 갱신한다 |
+| `import <폴더> [--owner <기본 소유자>]` | frontmatter 마크다운과 스킬 폴더(SKILL.md) 가져오기. 같은 단위는 갱신한다. 파일의 `id`가 DB에 없으면 그 id로 만들어, 내보낸 폴더를 빈 DB로 옮겨도 대체(`superseded_by`)와 링크가 이어진다 |
 | `export <폴더>` | 단위마다 frontmatter 마크다운으로 내보내기(백업, 이식) |
 | `eval <평가세트.json>` | 검색 품질 평가. 상위 5개 85%, 1위 60% 미만이면 실패 |
 | `judge-eval <평가세트.json>` | 모순 판정 LLM 품질 평가(`examples/judge-eval.json`). 정확도 85% 미만이거나 놓친 모순이 10%를 넘으면 실패 |

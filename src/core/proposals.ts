@@ -28,7 +28,7 @@ export interface Checks {
   warnings: string[];
   /** 같은 대상(또는 비슷한 제목의 신규)으로 검토 대기 중인 다른 제안 */
   pending: string[];
-  /** 폐기·대체하려는 단위를 links로 가리키는 현행 단위 */
+  /** 폐기·대체하려는 단위를 links로 가리키는 현행 단위와, 이 단위로 대체된(superseded_by) 단위 */
   referenced_by: string[];
   /** LLM 모순 판정(켜져 있을 때). 후보마다 같은 대상인지, 내용이 어긋나는지와 그 이유 */
   judgments?: Judgment[];
@@ -175,9 +175,22 @@ function mergeSources(cur: Source[], add: Source[]): Source[] {
  * 반영될 모습(candidate)을 검사한다. 제안할 때와 승인할 때(수정 후 승인 포함) 같은 검사를 거친다.
  * errors가 있으면 반영할 수 없다.
  */
-async function validateCandidate(p: Principal, candidate: UnitInput, current: Unit | undefined, domains: DomainRow[]): Promise<{ errors: string[]; warnings: string[] }> {
+async function validateCandidate(
+  p: Principal,
+  candidate: UnitInput,
+  current: Unit | undefined,
+  domains: DomainRow[],
+  opts: { restore?: boolean } = {}
+): Promise<{ errors: string[]; warnings: string[] }> {
   const errors: string[] = [];
   const warnings: string[] = [];
+  // 스킬·프롬프트 이름은 상태와 무관하게 하나뿐이다(이름으로 불러 쓰므로)
+  for (const [type, key] of [['skill', 'skill_name'], ['prompt', 'prompt_name']] as const) {
+    const name = candidate[key];
+    if (candidate.type !== type || !name) continue;
+    const taken = (await db().query(`SELECT id, status FROM units WHERE type = $1 AND extra->>'${key}' = $2 AND ($3::text IS NULL OR id <> $3) LIMIT 1`, [type, name, current?.id ?? null])).rows[0];
+    if (taken) errors.push(`${key} '${name}'은 이미 쓰이고 있다: ${taken.id} (${taken.status}). 그 단위를 update하거나 다른 이름을 쓴다`);
+  }
   if (!domains.some(d => d.path === candidate.domain)) errors.push(`도메인이 없다: ${candidate.domain}`);
   if (candidate.type === 'skill') {
     const e = validateSkill(candidate);
@@ -193,7 +206,8 @@ async function validateCandidate(p: Principal, candidate: UnitInput, current: Un
     else {
       const t = await getUnit(p, candidate.superseded_by);
       if (!t) errors.push(`superseded_by 대상이 없다: ${candidate.superseded_by}`);
-      else if (t.status !== 'active') errors.push(`superseded_by 대상이 현행이 아니다: ${t.id} (${t.status})`);
+      // 대체한 단위가 나중에 폐기될 수 있으므로, 백업을 되살릴 때(restore)는 현행이 아니어도 받는다
+      else if (t.status !== 'active' && !opts.restore) errors.push(`superseded_by 대상이 현행이 아니다: ${t.id} (${t.status})`);
     }
   } else if (candidate.superseded_by) {
     errors.push('superseded_by는 status가 superseded일 때만 쓴다');
@@ -262,11 +276,15 @@ async function similarUnits(candidate: UnitInput, excludeId: string | null, read
   for (const l of candidate.links ?? []) if (l.rel === 'contradicts') conf.add(l.target_id);
   for (const d of dup) conf.delete(d);
   for (const x of [...dup, ...conf]) weak.delete(x);
-  return { duplicates: [...dup], conflicts: [...conf], weak: [...weak] };
+  // 번호만 다른 제목처럼 비슷한 단위가 많은 묶음에서는 후보가 수십 개가 된다. 가까운 순으로 앞쪽만 남긴다.
+  const top = (s: Set<string>) => [...s].slice(0, MAX_CANDIDATES);
+  return { duplicates: top(dup), conflicts: top(conf), weak: top(weak) };
 }
 
 /** 이 유사도 이상인 단위는 후보가 아니어도 LLM 판정에 넘긴다(다른 도메인·유형에 저장된 같은 대상을 찾는다). */
 const WEAK_VECTOR_SIM = 0.65;
+/** 중복·충돌 후보 각각의 최대 개수 */
+const MAX_CANDIDATES = 10;
 
 /**
  * 후보를 LLM 판정으로 다시 나눈다. 판정이 꺼져 있거나 실패하면 유사도 후보를 그대로 돌려준다.
@@ -338,7 +356,8 @@ export async function isAutoApprovable(action: string, current: Unit | undefined
   return true;
 }
 
-export async function propose(p: Principal, raw: ProposeInput) {
+export async function propose(p: Principal, raw: ProposeInput, opts: { restore?: boolean } = {}) {
+  const restore = !!opts.restore && p.auth === 'system';
   if (!p.scopes.includes('propose')) throw new LoreError('forbidden', '제안 권한(propose)이 없는 토큰이다.', '제안 권한이 있는 토큰을 발급받는다.');
   const input = proposeInputSchema.parse(raw);
   const checks: Checks = { missing_fields: [], errors: [], duplicates: [], conflicts: [], sensitive: [], security_review_required: false, auto_approvable: false, warnings: [], pending: [], referenced_by: [] };
@@ -388,7 +407,7 @@ export async function propose(p: Principal, raw: ProposeInput) {
   if (!readable.includes(domain)) throw new LoreError('not_found', `도메인을 찾을 수 없다: ${domain}`, '');
 
   if (candidate) {
-    const v = await validateCandidate(p, candidate, current, domains);
+    const v = await validateCandidate(p, candidate, current, domains, { restore });
     checks.errors.push(...v.errors);
     checks.warnings.push(...v.warnings);
     if (checks.errors.length) throw new LoreError('invalid_argument', checks.errors.join('; '), '');
@@ -401,6 +420,10 @@ export async function propose(p: Principal, raw: ProposeInput) {
     if (input.action === 'update') {
       if (current!.status !== 'active') checks.warnings.push(`대상 단위가 현행이 아니다(${current!.status}).`);
       const u = input.unit!;
+      if (u.type && u.type !== current!.type) {
+        const lost = EXTRA_FIELDS[current!.type].filter(k => (current as any)[k] !== undefined && !EXTRA_FIELDS[u.type!].includes(k));
+        if (lost.length) checks.warnings.push(`유형이 ${current!.type}에서 ${u.type}으로 바뀌면서 ${lost.join(', ')} 필드가 사라진다.`);
+      }
       if (u.body !== undefined && u.body !== current!.body && (u.summary === undefined || u.summary === current!.summary)) {
         checks.warnings.push('본문이 바뀌었는데 summary는 그대로다. 검색 결과에는 summary가 실리므로 본문과 어긋나지 않는지 확인한다.');
       }
@@ -436,7 +459,7 @@ export async function propose(p: Principal, raw: ProposeInput) {
   if (current && current.status === 'active' && (input.action === 'deprecate' || (candidate?.status && candidate.status !== 'active'))) {
     checks.referenced_by = (
       await db().query<{ id: string }>(
-        `SELECT id FROM units WHERE status = 'active' AND id <> $1 AND domain = ANY($2) AND links @> $3::jsonb ORDER BY id LIMIT 50`,
+        `SELECT id FROM units WHERE id <> $1 AND domain = ANY($2) AND ((status = 'active' AND links @> $3::jsonb) OR superseded_by = $1) ORDER BY id LIMIT 50`,
         [current.id, readable, JSON.stringify([{ target_id: current.id }])]
       )
     ).rows.map(r => r.id);
@@ -515,10 +538,26 @@ export interface Decision {
   supersede?: string[];
   /** 신규 제안의 중복·충돌 후보를 확인했고 대체하지 않는 후보와는 내용이 모순되지 않는다는 확인 */
   acknowledge_conflicts?: boolean;
+  /** 백업을 되살릴 때(시스템 전용): 신규 단위에 쓸 id. 다른 단위의 superseded_by와 links가 이 id를 가리킨다. */
+  unit_id?: string;
+  /** 백업을 되살릴 때(시스템 전용): 대체 단위가 현행이 아니어도 받는다 */
+  restore?: boolean;
 }
 
 export async function decide(p: Principal, id: string, d: Decision): Promise<{ status: ProposalRow['status']; result_version: number | null; unit_id: string | null }> {
   const domains = await loadDomains();
+  const system = p.auth === 'system';
+  if (d.unit_id !== undefined && !(system && /^ku_[0-9A-Z]{26}$/.test(d.unit_id))) throw new LoreError('invalid_argument', 'unit_id를 지정할 수 없다.', '');
+  try {
+    return await decideTx(p, id, d, domains, system);
+  } catch (e) {
+    // 검사와 반영 사이에 다른 승인이 끼어들어 유일 제약에 걸린 경우(스킬·프롬프트 이름 등)
+    if ((e as { code?: string }).code === '23505') throw new LoreError('conflict', '같은 이름이나 id의 단위가 방금 반영됐다.', '제안 내용을 최신 상태와 비교해 다시 검토한다.');
+    throw e;
+  }
+}
+
+function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], system: boolean): Promise<{ status: ProposalRow['status']; result_version: number | null; unit_id: string | null }> {
   return tx(async c => {
     const pr = (await c.query('SELECT * FROM proposals WHERE id = $1 FOR UPDATE', [id])).rows[0] as ProposalRow | undefined;
     if (!pr) throw new LoreError('not_found', `제안을 찾을 수 없다: ${id}`, '');
@@ -564,7 +603,7 @@ export async function decide(p: Principal, id: string, d: Decision): Promise<{ s
       if (pr.action === 'update') candidate = mergedCandidate(current, patch);
     }
     if (candidate) {
-      const v = await validateCandidate({ ...p, auth: 'system' }, candidate, current, domains);
+      const v = await validateCandidate({ ...p, auth: 'system' }, candidate, current, domains, { restore: system && d.restore });
       if (v.errors.length) throw new LoreError('invalid_argument', v.errors.join('; '), '');
       if (scriptsChanged(pr.action, current, candidate) && !securityReviewer) {
         throw new LoreError('forbidden', 'scripts/가 포함된 스킬은 보안 검토 그룹이 승인해야 한다.', `${config.securityGroup} 그룹 구성원에게 검토를 요청한다.`);
@@ -602,7 +641,7 @@ export async function decide(p: Principal, id: string, d: Decision): Promise<{ s
       }
     }
 
-    const { unitId, version } = await apply(c, pr, patch, pr.proposed_by, actor);
+    const { unitId, version } = await apply(c, pr, patch, pr.proposed_by, actor, d.unit_id);
     for (const sid of supersede) await supersedeUnit(c, sid, unitId, pr.id, actor);
     const status = p.auth === 'system' ? 'auto_approved' : 'approved';
     await c.query(`UPDATE proposals SET status=$2, reviewed_by=$3, review_note=$4, decided_at=now(), result_version=$5, target_id=COALESCE(target_id,$6) WHERE id=$1`, [id, status, actor, d.note ?? null, version, unitId]);
@@ -637,7 +676,7 @@ function splitExtra(u: Record<string, any>): { base: Record<string, any>; extra:
 }
 
 /** 승인된 변경을 단위에 반영하고 새 버전을 이력에 남긴다. */
-async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, reviewer: Actor): Promise<{ unitId: string; version: number }> {
+async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, reviewer: Actor, forcedId?: string): Promise<{ unitId: string; version: number }> {
   const today = new Date().toISOString().slice(0, 10);
   let unitId: string;
   let version: number;
@@ -652,7 +691,8 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
     const full = unitInputSchema.parse(patch);
     await guard(full, null);
     const { base, extra } = splitExtra(full);
-    unitId = 'ku_' + ulid();
+    unitId = forcedId ?? 'ku_' + ulid();
+    if (forcedId && (await c.query('SELECT 1 FROM units WHERE id = $1', [forcedId])).rows[0]) throw new LoreError('conflict', `이미 있는 id다: ${forcedId}`, '');
     version = 1;
     await c.query(
       `INSERT INTO units (id, type, title, summary, body, domain, tags, status, superseded_by, sources, owner, valid_from, valid_until,

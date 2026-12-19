@@ -295,7 +295,7 @@ export function ReviewDetail() {
                       </CheckRow>
                     )}
                     {p.checks.referenced_by.length > 0 && (
-                      <CheckRow ok={false} label="이 단위를 참조하는 현행 단위">
+                      <CheckRow ok={false} label="이 단위를 참조하는 단위">
                         <Flex direction="column">
                           {p.checks.referenced_by.map((x: string) => (
                             <RLink key={x} to={`/units/${x}`}>

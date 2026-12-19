@@ -184,6 +184,61 @@ describe('제목 변경과 상태 전이', () => {
   });
 });
 
+describe('이름, 유형, 대체 관계', () => {
+  test('이미 쓰이는 스킬·프롬프트 이름으로는 새로 만들 수 없다', async () => {
+    const pr = await call(eng, 'lore_propose', {
+      action: 'create',
+      unit: { type: 'prompt', prompt_name: 'incident-report', title: '장애 보고 템플릿 2', summary: '장애 보고를 쓴다.', body: '장애 보고', template: '장애: {{incident}}', arguments: [{ name: 'incident', required: true }], domain: 'engineering', owner: 'platform-team' },
+      reason: 'r', sources: src
+    });
+    assert.equal(pr.error?.code, 'invalid_argument');
+    assert.match(pr.error!.message, /이미 쓰이고 있다: ku_/);
+    const md = '---\nname: release-notes\ndescription: 릴리스 노트를 쓴다.\n---\n\n본문\n';
+    const sk = await call(eng, 'lore_propose', {
+      action: 'create',
+      unit: { type: 'skill', skill_name: 'release-notes', title: '릴리스 노트 도우미 2', summary: '릴리스 노트를 쓴다.', body: '릴리스 노트를 쓴다.', files: [{ path: 'SKILL.md', content: md }], domain: 'engineering', owner: 'platform-team' },
+      reason: 'r', sources: src
+    });
+    assert.equal(sk.error?.code, 'invalid_argument');
+
+    // 같은 새 이름의 프롬프트 두 건이 함께 대기하면 뒤의 승인은 500이 아니라 거절된다
+    const mk = (title: string) => call(eng, 'lore_propose', {
+      action: 'create',
+      unit: { type: 'prompt', prompt_name: 'postmortem', title, summary: `${title}을 쓴다.`, body: title, template: '원인: {{cause}}', arguments: [{ name: 'cause', required: true }], domain: 'engineering', owner: 'platform-team' },
+      reason: 'r', sources: src
+    });
+    const [p1, p2] = [await mk('회고 보고 템플릿'), await mk('사후 분석 양식')];
+    assert.equal((await decide(engTok, p1.data.proposal_id, ACK)).json.status, 'approved');
+    const second = await decide(engTok, p2.data.proposal_id, ACK);
+    assert.ok([400, 409].includes(second.status), String(second.status));
+  });
+
+  test('유형을 바꿔 추가 필드가 사라지면 알려 준다', async () => {
+    const term = (await call(eng, 'lore_catalog', { type: 'term' })).data.units[0];
+    const t = (await readUnit(eng, term.id)).unit;
+    const p = await api(port, rootTok, '/proposals', { method: 'POST', body: { action: 'update', target_id: t.id, base_version: t.version, unit: { type: 'fact' }, reason: 'r', sources: src } });
+    assert.match(p.json.checks.warnings.join(' '), /aliases 필드가 사라진다/);
+    await decide(rootTok, p.json.proposal_id, { decision: 'reject' });
+  });
+
+  test('다른 단위를 대체한 단위를 폐기하려 하면 대체된 단위를 알려 준다', async () => {
+    const a = await make('캐시 TTL 기준', '캐시 TTL은 5분이다.');
+    const pb = await call(eng, 'lore_propose', rule('캐시 만료 시간 규칙', '캐시 TTL은 10분이다.'));
+    const b = (await decide(engTok, pb.data.proposal_id, { ...ACK, supersede: [a] })).json.unit_id;
+    const dep = await call(eng, 'lore_propose', { action: 'deprecate', target_id: b, reason: 'r' });
+    assert.deepEqual(dep.data.checks.referenced_by, [a]);
+    await decide(engTok, dep.data.proposal_id, { decision: 'reject' });
+  });
+
+  test('비슷한 제목이 많은 묶음에서도 후보는 가까운 것 몇 개만 낸다', async () => {
+    for (let i = 1; i <= 14; i++) await make(`빌드 서버 ${String(i).padStart(2, '0')}번 담당 규칙`, `빌드 서버 ${i}번의 담당은 ${i}조다.`);
+    const p = await call(eng, 'lore_propose', rule('빌드 서버 15번 담당 규칙', '빌드 서버 15번의 담당은 15조다.'));
+    assert.ok(p.data.checks.duplicates.length <= 10 && p.data.checks.conflicts.length <= 10, JSON.stringify(p.data.checks));
+    assert.ok(p.data.checks.duplicates.length >= 5);
+    await decide(engTok, p.data.proposal_id, { decision: 'reject' });
+  });
+});
+
 describe('입력 검증', () => {
   test('필수 항목과 형식', async () => {
     const base = rule('입력 검증용 규칙', '본문');
@@ -247,7 +302,7 @@ describe('가져오기', () => {
     writeFileSync(join(dir, 'hr', 'a.md'), md('연차 휴가 일수 기준', '입사 1년 이상은 연 16일이 발생한다(2026-12-19 기준).'));
     writeFileSync(join(dir, 'hr', 'b.md'), md('연차 휴가 일수 기준 개정안', '입사 1년 이상은 연 18일이 발생한다(2026-12-19 기준).'));
     const out = cli(env, 'import', dir);
-    assert.match(out, /신규 1, 수정 1/);
+    assert.match(out, /신규 1, 수정 1, 변경 없음 0, 문제 0/);
     assert.match(out, /b\.md: 비슷한 기존 단위가 있다/);
     assert.match(cli(env, 'import', dir), /신규 0, 수정 0, 변경 없음 2/);
   });

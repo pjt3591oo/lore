@@ -82,6 +82,10 @@ async function importDir(dir: string, defaultOwner?: string) {
   const problems: string[] = [];
   const today = new Date().toISOString().slice(0, 10);
 
+  const similarNotes: string[] = [];
+  /** 가리키는 단위(superseded_by, links)가 아직 안 들어와 미룬 파일. 나머지를 넣은 뒤 다시 시도한다. */
+  let deferred: { unit: Record<string, any>; file: string; error: string }[] = [];
+
   const submit = async (unit: Record<string, any>, file: string) => {
     try {
       const sources = unit.sources?.length ? unit.sources : [{ title: '가져온 파일', url: `file:///${relative(dir, file).replace(/\\/g, '/')}`, checked_at: today }];
@@ -94,16 +98,20 @@ async function importDir(dir: string, defaultOwner?: string) {
           return;
         }
       }
+      // 내보낸 파일의 id가 이 DB에 없으면 그 id로 만든다. 그래야 다른 단위의 superseded_by와 links가 이어진다.
+      const keepId = !existing && typeof unit.id === 'string' && /^ku_[0-9A-Z]{26}$/.test(unit.id) ? unit.id : undefined;
       const r = existing
-        ? await propose(SYSTEM, { action: 'update', target_id: existing.id, base_version: existing.version, unit: fields, reason: `가져오기: ${relative(dir, file)}`, sources: unit.sources?.length || !existing.sources.length ? sources : existing.sources })
-        : await propose(SYSTEM, { action: 'create', unit: { ...fields, sources }, reason: `가져오기: ${relative(dir, file)}`, sources });
-      if (r.status === 'pending') await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import', acknowledge_conflicts: true });
+        ? await propose(SYSTEM, { action: 'update', target_id: existing.id, base_version: existing.version, unit: fields, reason: `가져오기: ${relative(dir, file)}`, sources: unit.sources?.length || !existing.sources.length ? sources : existing.sources }, { restore: true })
+        : await propose(SYSTEM, { action: 'create', unit: { ...fields, sources }, reason: `가져오기: ${relative(dir, file)}`, sources }, { restore: true });
+      if (r.status === 'pending') await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import', acknowledge_conflicts: true, restore: true, unit_id: keepId });
       const similar = [...r.checks.duplicates, ...r.checks.conflicts];
-      if (!existing && similar.length) problems.push(`${file}: 비슷한 기존 단위가 있다(${similar.join(', ')}). 같은 대상이면 하나로 합친다`);
+      if (!existing && !keepId && similar.length) similarNotes.push(`${file}: 비슷한 기존 단위가 있다(${similar.join(', ')})`);
       if (r.checks.sensitive.length) problems.push(`${file}: 민감정보 패턴 ${r.checks.sensitive.map(s => s.pattern).join(', ')}`);
       existing ? updated++ : created++;
     } catch (e) {
-      problems.push(`${file}: ${(e as Error).message}`);
+      const msg = (e as Error).message;
+      if (/대상이 없다/.test(msg)) deferred.push({ unit, file, error: msg });
+      else problems.push(`${file}: ${msg}`);
     }
   };
 
@@ -141,9 +149,22 @@ async function importDir(dir: string, defaultOwner?: string) {
     for (const s of unit.sources ?? []) if (s.checked_at instanceof Date) s.checked_at = s.checked_at.toISOString().slice(0, 10);
     await submit(unit, f);
   }
+  // 미룬 파일은 더 들어가는 것이 없을 때까지 다시 시도한다
+  while (deferred.length) {
+    const round = deferred;
+    deferred = [];
+    for (const d of round) await submit(d.unit, d.file);
+    if (deferred.length >= round.length) break;
+  }
+  for (const d of deferred) problems.push(`${d.file}: ${d.error}`);
   await drainJobs();
   console.log(`가져오기: 신규 ${created}, 수정 ${updated}, 변경 없음 ${unchanged}, 문제 ${problems.length}`);
   for (const p of problems) console.log('  - ' + p);
+  if (similarNotes.length) {
+    console.log(`비슷한 기존 단위가 있는 신규 ${similarNotes.length}건(같은 대상이면 하나로 합친다):`);
+    for (const n of similarNotes.slice(0, 10)) console.log('  - ' + n);
+    if (similarNotes.length > 10) console.log(`  … 외 ${similarNotes.length - 10}건`);
+  }
 }
 
 async function exportDir(dir: string) {

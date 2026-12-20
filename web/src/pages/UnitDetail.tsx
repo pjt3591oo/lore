@@ -172,6 +172,22 @@ export function UnitDetail() {
                             <DataList.Label>마지막 검토</DataList.Label>
                             <DataList.Value>{u.reviewed_at}</DataList.Value>
                           </DataList.Item>
+                          {(u.valid_from || u.valid_until) && (
+                            <DataList.Item>
+                              <DataList.Label>유효 기간</DataList.Label>
+                              <DataList.Value>
+                                <Flex gap="2" align="center" wrap="wrap">
+                                  {u.valid_from ?? ''} ~ {u.valid_until ?? ''}
+                                  {(() => {
+                                    const today = new Date().toLocaleDateString('en-CA');
+                                    if (u.valid_from && today < u.valid_from) return <Badge color="amber" variant="soft">시행 전</Badge>;
+                                    if (u.valid_until && today > u.valid_until) return <Badge color="gray" variant="soft">기간 끝남</Badge>;
+                                    return <Badge color="green" variant="soft">시행 중</Badge>;
+                                  })()}
+                                </Flex>
+                              </DataList.Value>
+                            </DataList.Item>
+                          )}
                           {extras.map(k => (
                             <DataList.Item key={k}>
                               <DataList.Label>{EXTRA_LABELS[k]}</DataList.Label>

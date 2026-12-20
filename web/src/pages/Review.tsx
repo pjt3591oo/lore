@@ -181,6 +181,8 @@ export function ReviewDetail() {
         const ackTargets = p.action === 'update' ? openCandidates.filter(x => ['contradicts', 'duplicate'].includes(judgment(x)?.relation)) : openCandidates;
         const needAck = (p.action === 'create' || p.action === 'update') && ackTargets.length > 0;
         const flagged = openCandidates.filter(x => judgment(x)?.relation === 'contradicts');
+        // 앞날부터 시행되는 단위로 대체하면 서버는 대체할 단위를 시행 전날까지 현행으로 두고 시행일에 대체한다
+        const startsOn: string | undefined = r.after?.valid_from && r.after.valid_from > new Date().toLocaleDateString('en-CA') ? r.after.valid_from : undefined;
                 const dismissed = (p.checks.judgments ?? []).filter((j: any) => !candidates.includes(j.id));
         const candidateList = (ids: string[]) => (
           <Flex direction="column" gap="2" mt="1">
@@ -355,6 +357,11 @@ export function ReviewDetail() {
                       <Field label="검토 메모">
                         <TextField.Root value={note} onChange={e => setNote(e.target.value)} placeholder="선택" />
                       </Field>
+                      {startsOn && supersede.length > 0 && (
+                        <Notice>
+                          이 단위는 {startsOn}부터 시행된다. 대체할 {supersede.length}건은 지금 대체하지 않고 시행 전날까지 현행으로 두며(유효 기간 끝을 그날로 줄인다), {startsOn}에 대체한다.
+                        </Notice>
+                      )}
                       {needAck && (
                         <Text as="label" size="2">
                           <Flex gap="2" align="start">

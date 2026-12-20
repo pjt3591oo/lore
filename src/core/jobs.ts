@@ -85,6 +85,9 @@ const handlers: Record<string, Handler> = {
   }
 };
 
+/** 이 프로세스가 지금 실행 중인 작업(서버를 끌 때 끝내지 못하면 큐로 되돌린다) */
+let runningJob: { id: number; attempts: number } | null = null;
+
 /** 대기 중인 작업 하나를 집어 실행한다. 실행한 작업이 있으면 true. kinds를 주면 그 종류만 집는다. */
 export async function runOneJob(kinds?: string[]): Promise<boolean> {
   const job = (
@@ -96,6 +99,7 @@ export async function runOneJob(kinds?: string[]): Promise<boolean> {
     )
   ).rows[0];
   if (!job) return false;
+  runningJob = { id: job.id, attempts: job.attempts };
   try {
     const h = handlers[job.kind];
     if (!h) throw new Error(`unknown job kind ${job.kind}`);
@@ -107,8 +111,24 @@ export async function runOneJob(kinds?: string[]): Promise<boolean> {
       `UPDATE jobs SET status = $2, last_error = $3, run_after = now() + ($4 || ' seconds')::interval, updated_at = now() WHERE id = $1`,
       [job.id, retry ? 'queued' : 'failed', (e as Error).message, String(30 * 2 ** job.attempts)]
     );
+  } finally {
+    runningJob = null;
   }
   return true;
+}
+
+/**
+ * 서버를 끌 때 끝내지 못한 작업을 바로 큐로 되돌린다. 그대로 두면 running으로 남아 30분 뒤에야 다른 서버가 다시 집는다.
+ * 중단은 작업의 잘못이 아니므로 시도 횟수에 세지 않는다.
+ */
+export async function requeueRunningJob(): Promise<number | null> {
+  const j = runningJob;
+  if (!j) return null;
+  await db().query(
+    `UPDATE jobs SET status = 'queued', attempts = GREATEST(attempts - 1, 0), last_error = '서버 종료로 중단', run_after = now(), updated_at = now() WHERE id = $1 AND status = 'running'`,
+    [j.id]
+  );
+  return j.id;
 }
 
 /**
@@ -165,9 +185,17 @@ export async function drainJobs(max = 1000, kinds?: string[]): Promise<number> {
   return n;
 }
 
-export function startWorker(intervalMs = 1000): () => void {
+/** 작업자를 띄운다. 돌려주는 함수는 작업자를 멈추고, 실행 중인 작업이 끝나면 풀리는 Promise를 돌려준다. */
+export function startWorker(intervalMs = 1000): () => Promise<void> {
   let stopped = false;
   let lastRepair = 0;
+  let wake: (() => void) | undefined;
+  const sleep = (ms: number) => new Promise<void>(r => {
+    const t = setTimeout(r, ms);
+    wake = () => { clearTimeout(t); r(); };
+  });
+  let finished!: () => void;
+  const done = new Promise<void>(r => (finished = r));
   const loop = async () => {
     while (!stopped) {
       try {
@@ -176,12 +204,13 @@ export function startWorker(intervalMs = 1000): () => void {
           await repairJobs();
           await ensureSourceCheck();
         }
-        if (!(await runOneJob())) await new Promise(r => setTimeout(r, intervalMs));
+        if (!(await runOneJob())) await sleep(intervalMs);
       } catch (e) {
         console.error('[jobs]', (e as Error).message);
-        await new Promise(r => setTimeout(r, intervalMs * 5));
+        await sleep(intervalMs * 5);
       }
     }
+    finished();
   };
   void (async () => {
     // 출처 링크 검사는 하루 한 번. 대기 중인 게 없으면 loop가 하나 넣는다.
@@ -189,5 +218,7 @@ export function startWorker(intervalMs = 1000): () => void {
   })().catch(e => console.error('[jobs] start failed', e));
   return () => {
     stopped = true;
+    wake?.();
+    return done;
   };
 }

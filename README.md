@@ -120,6 +120,7 @@ docker compose --profile app up -d --build
 | `LORE_MAX_PENDING_PER_USER` | `50` | 한 사용자가 검토 대기로 쌓을 수 있는 제안 수. 넘으면 `rate_limited` |
 | `LORE_LOG_RETENTION_DAYS` | `400` | 사용·연결 로그를 남기는 날 수. 인증 실패 기록은 7일 |
 | `LORE_DB_POOL` | `10` | DB 연결 풀 크기 |
+| `LORE_SHUTDOWN_TIMEOUT_MS` | `8000` | 종료 신호를 받은 뒤 처리 중인 요청과 작업을 기다리는 시간. 넘기면 연결을 끊고 작업을 큐로 되돌린다 |
 | `LORE_MIN_VECTOR_SIM` | `0.5` | 벡터 검색 결과로 인정할 최소 코사인 유사도 |
 | `LORE_OAUTH_ISSUER` | (없음) | 인가 서버 issuer. 비우면 개인 액세스 토큰만 받는다 |
 | `LORE_OAUTH_AUDIENCE`, `LORE_OAUTH_GROUPS_CLAIM` | `lore`, `groups` | JWT 검증 기준 |

@@ -11,8 +11,8 @@ import { createLoreServer } from './mcp.js';
 import { authenticate, protectedResourceMetadata, wwwAuthenticate } from './auth.js';
 import { logConnection } from './core/usage.js';
 import { restApi } from './rest.js';
-import { migrate } from './db.js';
-import { startWorker } from './core/jobs.js';
+import { closeDb, migrate } from './db.js';
+import { requeueRunningJob, startWorker } from './core/jobs.js';
 import { ipAllowed, clientIp } from './net.js';
 import type { Principal } from './core/types.js';
 
@@ -130,13 +130,57 @@ export function buildApp(): Hono {
   return app;
 }
 
-export async function main() {
+/**
+ * 서버를 띄운다. shutdown은 새 연결을 받지 않고, 처리 중인 요청과 작업이 끝나기를 기다린 뒤 DB 연결을 닫는다.
+ * 제한 시간(LORE_SHUTDOWN_TIMEOUT_MS, 기본 8초: docker stop은 10초 뒤 강제로 끈다)을 넘기면 남은 연결을 끊고
+ * 실행 중이던 작업을 큐로 되돌린다. 그래야 다른 서버가 30분을 기다리지 않고 바로 이어서 한다.
+ */
+export async function startLore(): Promise<{ port: number; shutdown: (reason?: string) => Promise<void> }> {
   await migrate();
-  startWorker();
+  const stopWorker = startWorker();
   const app = buildApp();
-  serve({ fetch: app.fetch, port: config.port, hostname: config.host }, addr => {
-    console.log(`[lore] listening on http://${config.host}:${addr.port} (MCP /mcp, view /, API /api)`);
+  let port = config.port;
+  const server = await new Promise<ReturnType<typeof serve>>(resolve => {
+    const s = serve({ fetch: app.fetch, port: config.port, hostname: config.host }, addr => {
+      port = addr.port;
+      console.log(`[lore] listening on http://${config.host}:${addr.port} (MCP /mcp, view /, API /api)`);
+      resolve(s);
+    });
   });
+  let closing: Promise<void> | undefined;
+  const shutdown = (reason = 'shutdown') =>
+    (closing ??= (async () => {
+      const limit = Number(process.env.LORE_SHUTDOWN_TIMEOUT_MS ?? 8000);
+      console.log(`[lore] ${reason}: 새 요청을 받지 않고 처리 중인 요청과 작업을 마무리한다(최대 ${limit}ms)`);
+      const closed = new Promise<void>(r => server.close(() => r()));
+      // 처리 중이던 요청이 끝난 연결은 keep-alive로 남아 server.close를 붙잡는다(기본 5초). 쉬는 연결은 그때그때 닫는다.
+      (server as any).closeIdleConnections?.();
+      const idle = setInterval(() => (server as any).closeIdleConnections?.(), 100);
+      let timer: NodeJS.Timeout | undefined;
+      const timedOut = await Promise.race([
+        Promise.all([closed, stopWorker()]).then(() => false),
+        new Promise<boolean>(r => (timer = setTimeout(() => r(true), limit)))
+      ]);
+      clearTimeout(timer);
+      clearInterval(idle);
+      if (timedOut) {
+        (server as any).closeAllConnections?.();
+        const id = await requeueRunningJob().catch(() => null);
+        console.log(`[lore] 제한 시간을 넘겨 남은 연결을 끊었다${id ? `, 작업 ${id}를 큐로 되돌렸다` : ''}`);
+      }
+      await closeDb().catch(() => {});
+      console.log('[lore] 종료');
+    })());
+  return { port, shutdown };
+}
+
+export async function main() {
+  const { shutdown } = await startLore();
+  for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+    process.once(sig, () => {
+      void shutdown(sig).finally(() => process.exit(0));
+    });
+  }
 }
 
 if (process.argv[1] && /server\.(ts|js)$/.test(process.argv[1])) {

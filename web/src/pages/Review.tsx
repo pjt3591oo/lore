@@ -47,6 +47,15 @@ export function ReviewQueue({ canPropose = true }: { canPropose?: boolean }) {
       </SegmentedControl.Root>
       <Loadable state={list}>
         {(rows: any[]) => (
+          <>
+          {rows.length >= (status === 'pending' ? 500 : 100) && (
+            <Notice color="amber">
+              {status === 'pending'
+                ? `검토 대기가 많아 ${rows.length}건만 보인다.`
+                : `최근 ${rows.length}건만 보인다.`}
+            </Notice>
+          )}
+          {status === 'pending' && rows.length > 0 && <Muted size="1">내가 검토할 수 있는 제안을 앞에, 오래 기다린 것부터 보인다.</Muted>}
           <Table.Root variant="surface">
             <Table.Header>
               <Table.Row>
@@ -91,6 +100,7 @@ export function ReviewQueue({ canPropose = true }: { canPropose?: boolean }) {
               {rows.length === 0 && <EmptyRow cols={7}>검토할 제안이 없다</EmptyRow>}
             </Table.Body>
           </Table.Root>
+          </>
         )}
       </Loadable>
     </>

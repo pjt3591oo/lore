@@ -5,7 +5,7 @@ import type { ChildProcess } from 'node:child_process';
 import { api, baseEnv, cli, issue, resetDb, startServer } from './helpers.js';
 
 const port = 19650 + Math.floor(Math.random() * 30);
-const env = baseEnv(port, { LORE_LLM_URL: '', LORE_EMBED_URL: 'none' });
+const env = baseEnv(port, { LORE_LLM_URL: '', LORE_EMBED_URL: 'none', LORE_MAX_PENDING_PER_USER: '500' });
 let server: ChildProcess;
 let closer: string, fin: string, admin: string;
 
@@ -48,4 +48,25 @@ test('소유자 이름이 어떤 사용자·그룹과도 맞지 않으면 알려
   assert.equal(r.json.warnings.length, 1);
   assert.match(r.json.warnings[0], /legl-team/);
   assert.deepEqual((await save(admin, { path: 'legal', owner: 'ada' })).json.warnings, [], '사용자 이름도 소유자가 될 수 있다');
+});
+
+test('검토 대기 목록은 내가 검토할 제안을 앞에, 오래 기다린 것부터 보인다', async () => {
+  const src = [{ title: '규정', url: 'https://example.com/r', checked_at: '2026-12-01' }];
+  const create = (t: string, domain: string, owner: string, title: string) =>
+    api(port, t, '/proposals', { method: 'POST', body: { action: 'create', unit: { type: 'fact', title, summary: '요약이다.', body: `${title} 본문이다.`, domain, owner }, reason: '등록', sources: src } });
+  // closer가 검토할 결산 제안이 가장 먼저 들어오고, 그 뒤 읽기만 하는 finance 제안이 110건 쌓인다
+  const first = await create(fin, 'finance/closing', 'closing-team', '결산 마감 일정 0');
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  for (let i = 0; i < 110; i++) assert.equal((await create(fin, 'finance', 'finance-team', `재무 공지 ${i}번째 안내`)).status, 200);
+  const second = await create(fin, 'finance/closing', 'closing-team', '결산 마감 일정 1');
+
+  const list = (await api(port, closer, '/proposals?status=pending')).json as any[];
+  assert.ok(list.length >= 112, String(list.length));
+  assert.deepEqual(list.slice(0, 2).map(x => x.id), [first.json.proposal_id, second.json.proposal_id], '검토할 수 있는 것이 앞에, 오래된 순으로');
+  assert.equal(list[0].can_review, true);
+  assert.equal(list[2].can_review, false);
+  // 다른 상태(전체)는 최근 것부터 100건
+  const all = (await api(port, closer, '/proposals')).json as any[];
+  assert.equal(all.length, 100);
+  assert.equal(all[0].id, second.json.proposal_id);
 });

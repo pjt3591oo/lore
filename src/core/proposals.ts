@@ -630,20 +630,29 @@ function normalizeProposal(r: any): ProposalRow {
   return { ...r, created_at: new Date(r.created_at).toISOString(), decided_at: r.decided_at && new Date(r.decided_at).toISOString() };
 }
 
+/** 검토 대기 목록은 오래된 것부터 이만큼, 나머지 상태는 최근 것부터 LIST_LIMIT만큼 */
+export const PENDING_LIST_LIMIT = 500;
+export const LIST_LIMIT = 100;
+
 export async function listProposals(p: Principal, opts: { status?: string; limit?: number }): Promise<(ProposalRow & { can_review: boolean; target_title: string | null; outdated: boolean })[]> {
   const readable = await readableDomains(p);
   const domains = await loadDomains();
+  // 검토 대기는 큐다: 오래 기다린 것부터 보여야 하고, 읽을 수 있는 다른 도메인의 제안에 밀려 내가 검토할 제안이 잘리면 안 된다
+  const pending = opts.status === 'pending';
   const rows = (
     await db().query(
       `SELECT pr.*, u.title AS target_title, u.domain AS target_domain, u.version AS target_version FROM proposals pr LEFT JOIN units u ON u.id = pr.target_id
         WHERE pr.domain = ANY($1) AND ($2::text IS NULL OR pr.status = $2)
           -- 대상 단위가 지금 읽을 수 없는 도메인에 있으면 자기 제안만 보인다(제목은 가린다)
           AND (u.id IS NULL OR u.domain = ANY($1) OR pr.proposed_by->>'user' = $4)
-        ORDER BY pr.created_at DESC LIMIT $3`,
-      [readable, opts.status ?? null, opts.limit ?? 100, p.user]
+        ORDER BY pr.created_at ${pending ? 'ASC' : 'DESC'} LIMIT $3`,
+      [readable, opts.status ?? null, opts.limit ?? (pending ? PENDING_LIST_LIMIT : LIST_LIMIT), p.user]
     )
   ).rows;
-  return rows.map(r => ({ ...normalizeProposal(r), target_title: r.target_domain && !readable.includes(r.target_domain) ? null : r.target_title ?? null, can_review: r.status === 'pending' && canReview(p, domains, r), outdated: isOutdated(r) }));
+  const out = rows.map(r => ({ ...normalizeProposal(r), target_title: r.target_domain && !readable.includes(r.target_domain) ? null : r.target_title ?? null, can_review: r.status === 'pending' && canReview(p, domains, r), outdated: isOutdated(r) }));
+  // 내가 검토할 수 있는 것을 앞에 둔다(그 안에서는 오래된 순). 정렬은 안정적이라 같은 무리 안의 순서는 그대로다.
+  if (pending) out.sort((a, b) => Number(b.can_review) - Number(a.can_review));
+  return out;
 }
 
 /** 제안 뒤에 대상 단위가 바뀌어 그대로는 승인할 수 없는 수정 제안 */

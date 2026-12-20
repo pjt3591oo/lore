@@ -44,7 +44,7 @@ const handlers: Record<string, Handler> = {
   },
 
   /** 앞날부터 시행되는 단위가 승인될 때 예약한 대체 */
-  async supersede_at(payload: { unit_id: string; by: string; from: string; proposal_id: string }) {
+  async supersede_at(payload: { unit_id: string; by: string; from: string; proposal_id: string | null }) {
     if ((await applyScheduledSupersede(payload)) === 'later') await enqueue(null, 'supersede_at', payload, 3600_000);
   },
 

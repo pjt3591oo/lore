@@ -5,7 +5,7 @@ import { parse as parseYaml, stringify as toYaml } from 'yaml';
 import { closeDb, db, migrate } from './db.js';
 import { disablePrincipal, issueToken, listTokens, revokeToken, upsertPrincipal, PAT_TTL_DAYS, type Scope } from './core/tokens.js';
 import { connectionReport } from './core/usage.js';
-import { propose, decide } from './core/proposals.js';
+import { propose, decide, enqueueScheduledSupersede, scheduledSupersedes } from './core/proposals.js';
 import { search, getUnit } from './core/units.js';
 import { drainJobs } from './core/jobs.js';
 import { audit, enqueue } from './core/audit.js';
@@ -103,8 +103,11 @@ async function importDir(dir: string, defaultOwner?: string) {
   const similarNotes: string[] = [];
   /** 가리키는 단위(superseded_by, links)가 아직 안 들어와 미룬 파일. 나머지를 넣은 뒤 다시 시도한다. */
   let deferred: { unit: Record<string, any>; file: string; error: string }[] = [];
+  /** 내보낸 파일에 적힌 예약 대체. 모든 단위를 넣은 뒤 되살린다. */
+  const schedules: { file: string; unitId?: string; by: string; date: string }[] = [];
 
-  const submit = async (unit: Record<string, any>, file: string) => {
+  const submit = async (raw: Record<string, any>, file: string) => {
+    const { replaced_on: replacedOn, ...unit } = raw;
     try {
       const sources = unit.sources?.length ? unit.sources : [{ title: '가져온 파일', url: `file:///${relative(dir, file).replace(/\\/g, '/')}`, checked_at: today }];
       const existing = unit.id ? await getUnit(SYSTEM, unit.id) : await findExisting(unit);
@@ -118,6 +121,7 @@ async function importDir(dir: string, defaultOwner?: string) {
         const same = Object.entries(fields).every(([k, v]) => v === undefined || stableJson(norm(k, v)) === stableJson(norm(k, (existing as any)[k])));
         if (same) {
           unchanged++;
+          if (replacedOn?.id && replacedOn?.date) schedules.push({ file, unitId: existing.id, by: String(replacedOn.id), date: String(replacedOn.date instanceof Date ? replacedOn.date.toISOString().slice(0, 10) : replacedOn.date) });
           return;
         }
       }
@@ -126,14 +130,15 @@ async function importDir(dir: string, defaultOwner?: string) {
       const r = existing
         ? await propose(SYSTEM, { action: 'update', target_id: existing.id, base_version: existing.version, unit: fields, reason: `가져오기: ${relative(dir, file)}`, sources: unit.sources?.length || !existing.sources.length ? sources : existing.sources }, { restore: true })
         : await propose(SYSTEM, { action: 'create', unit: { ...fields, sources }, reason: `가져오기: ${relative(dir, file)}`, sources }, { restore: true });
-      if (r.status === 'pending') await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import', acknowledge_conflicts: true, restore: true, unit_id: keepId });
+      const applied = r.status === 'pending' ? await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import', acknowledge_conflicts: true, restore: true, unit_id: keepId }) : undefined;
+      if (replacedOn?.id && replacedOn?.date) schedules.push({ file, unitId: existing?.id ?? applied?.unit_id ?? undefined, by: String(replacedOn.id), date: String(replacedOn.date instanceof Date ? replacedOn.date.toISOString().slice(0, 10) : replacedOn.date) });
       const similar = [...r.checks.duplicates, ...r.checks.conflicts];
       if (!existing && !keepId && similar.length) similarNotes.push(`${file}: 비슷한 기존 단위가 있다(${similar.join(', ')})`);
       if (r.checks.sensitive.length) problems.push(`${file}: 민감정보 패턴 ${r.checks.sensitive.map(s => s.pattern).join(', ')}`);
       existing ? updated++ : created++;
     } catch (e) {
       const msg = e instanceof ZodError ? e.issues.map(i => `${i.path.filter(x => x !== 'unit').join('.')}: ${i.message}`).join('; ') : (e as Error).message;
-      if (/대상이 없다/.test(msg)) deferred.push({ unit, file, error: msg });
+      if (/대상이 없다/.test(msg)) deferred.push({ unit: raw, file, error: msg });
       else problems.push(`${file}: ${msg}`);
     }
   };
@@ -211,6 +216,19 @@ async function importDir(dir: string, defaultOwner?: string) {
     if (deferred.length >= round.length) break;
   }
   for (const d of deferred) problems.push(`${d.file}: ${d.error}`);
+  // 단위가 이미 같아 변경 없음으로 지나간 파일의 예약도 되살린다(예약 작업만 사라진 DB)
+  let rescheduled = 0;
+  for (const s of schedules) {
+    const unitId = s.unitId;
+    if (!unitId) continue;
+    const [u, b] = await Promise.all([getUnit(SYSTEM, unitId), getUnit(SYSTEM, s.by)]);
+    if (u?.status !== 'active' || b?.status !== 'active') {
+      problems.push(`${s.file}: 예약 대체를 되살리지 않았다(단위나 바뀔 단위 ${s.by}가 현행이 아니다)`);
+      continue;
+    }
+    if (await enqueueScheduledSupersede(null, unitId, s.by, s.date, null)) rescheduled++;
+  }
+  if (rescheduled) console.log(`예약 대체 ${rescheduled}건을 되살렸다`);
   await drainJobs();
   console.log(`가져오기: 신규 ${created}, 수정 ${updated}, 변경 없음 ${unchanged}, 문제 ${problems.length}`);
   for (const p of problems) console.log('  - ' + p);
@@ -221,12 +239,14 @@ async function importDir(dir: string, defaultOwner?: string) {
   }
 }
 
-function unitFrontmatter(u: Unit): Record<string, unknown> {
+function unitFrontmatter(u: Unit, replacedOn?: { id: string; date: string }): Record<string, unknown> {
   const fm: Record<string, unknown> = {
     id: u.id, type: u.type, title: u.title, summary: u.summary, domain: u.domain, tags: u.tags, status: u.status,
     superseded_by: u.superseded_by ?? undefined, sources: u.sources, owner: u.owner, valid_from: u.valid_from ?? undefined,
     valid_until: u.valid_until ?? undefined, reviewed_at: u.reviewed_at, review_interval_days: u.review_interval_days ?? undefined,
-    links: u.links.length ? u.links : undefined, version: u.version
+    links: u.links.length ? u.links : undefined, version: u.version,
+    // 시행일에 대체가 예약돼 있으면 함께 적는다. 다시 가져오면 예약도 되살린다.
+    replaced_on: replacedOn
   };
   for (const k of EXTRA_FIELDS[u.type]) if ((u as any)[k] !== undefined) fm[k] = (u as any)[k];
   for (const k of Object.keys(fm)) if (fm[k] === undefined) delete fm[k];
@@ -246,6 +266,7 @@ async function exportDir(dir: string) {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, EXPORT_MARKER), 'lore export가 만든 폴더다. 다시 내보내면 이 폴더의 내용을 지우고 새로 쓴다.\n', 'utf8');
   const rows = (await db().query(`SELECT id FROM units WHERE status <> 'draft' ORDER BY domain, id`)).rows;
+  const scheduled = await scheduledSupersedes();
   for (const { id } of rows) {
     const u = (await getUnit(SYSTEM, id)) as Unit;
     const target = join(dir, ...u.domain.split('/'));
@@ -256,12 +277,12 @@ async function exportDir(dir: string) {
         mkdirSync(dirname(join(sd, f.path)), { recursive: true });
         writeFileSync(join(sd, f.path), f.content, 'utf8');
       }
-      const side: Record<string, unknown> = { ...unitFrontmatter(u), body: u.body };
+      const side: Record<string, unknown> = { ...unitFrontmatter(u, scheduled.get(u.id)), body: u.body };
       delete side.type;
       writeFileSync(join(sd, SKILL_SIDECAR), toYaml(side), 'utf8');
       continue;
     }
-    const fm = unitFrontmatter(u);
+    const fm = unitFrontmatter(u, scheduled.get(u.id));
     writeFileSync(join(target, `${u.id}.md`), `---\n${toYaml(fm).trim()}\n---\n\n${u.body}\n`, 'utf8');
   }
   console.log(`내보내기: ${rows.length}개 → ${dir}`);

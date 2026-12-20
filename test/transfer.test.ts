@@ -137,3 +137,35 @@ test('CLI의 도메인 추가는 경로 형식과 상위 도메인을 확인한�
   assert.equal((await sql(`SELECT count(*)::int n FROM domains WHERE path IN ('ghost/child', 'Bad Path')`))[0].n, 0);
   assert.equal(readdirSync('.').includes('Bad Path'), false);
 });
+
+test('시행일에 대체가 예약된 단위는 내보내고 다시 가져와도 예약이 되살아난다', async () => {
+  const y = new Date().getUTCFullYear() + 1;
+  const OLD = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+  const NEW = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FAW';
+  const d = tmp('lore-sched-');
+  mkdirSync(join(d, 'hr'), { recursive: true });
+  writeFileSync(join(d, 'hr', 'old.md'), `---\nid: ${OLD}\ntype: rule\ntitle: 육아 휴직 급여 기준\nsummary: 월 150만원까지 준다.\ndomain: hr\nowner: people-team\nvalid_until: ${y}-02-28\nreplaced_on:\n  id: ${NEW}\n  date: ${y}-03-01\n---\n\n육아 휴직 급여는 월 150만원까지 준다.\n`);
+  writeFileSync(join(d, 'hr', 'new.md'), `---\nid: ${NEW}\ntype: rule\ntitle: 육아 휴직 급여 기준 개정\nsummary: 월 200만원까지 준다.\ndomain: hr\nowner: people-team\nvalid_from: ${y}-03-01\n---\n\n육아 휴직 급여는 월 200만원까지 준다.\n`);
+  const jobs = () => sql(`SELECT payload->>'by' AS by, payload->>'from' AS "from" FROM jobs WHERE kind = 'supersede_at' AND status = 'queued' AND payload->>'unit_id' = $1`, [OLD]);
+
+  const first = run('import', d);
+  assert.match(first, /신규 2, .*문제 0/, first);
+  assert.match(first, /예약 대체 1건을 되살렸다/);
+  assert.deepEqual(await jobs(), [{ by: NEW, from: `${y}-03-01` }]);
+
+  const ex = tmp('lore-sched-ex-');
+  run('export', ex);
+  assert.match(readFileSync(join(ex, 'hr', `${OLD}.md`), 'utf8'), new RegExp(`replaced_on:\\s+id: ${NEW}\\s+date: "?${y}-03-01`));
+
+  // 같은 DB에 다시 가져와도 예약이 겹치지 않는다
+  assert.doesNotMatch(run('import', ex), /예약 대체/);
+  assert.equal((await jobs()).length, 1);
+
+  // 새 DB로 옮기면 예약을 되살린다
+  await resetDb();
+  setup();
+  run('import', 'examples/knowledge');
+  const out = run('import', ex);
+  assert.match(out, /예약 대체 1건을 되살렸다/, out);
+  assert.deepEqual(await jobs(), [{ by: NEW, from: `${y}-03-01` }]);
+});

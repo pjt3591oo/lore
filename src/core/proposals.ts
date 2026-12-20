@@ -840,14 +840,33 @@ async function scheduleSupersede(c: Tx, id: string, byId: string, from: string, 
   if (!r.rows[0]) throw new LoreError('conflict', `supersede 대상이 현행이 아니다: ${id}`, '');
   const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [id])).rows[0];
   await c.query('INSERT INTO unit_versions (unit_id, version, snapshot, proposal_id) VALUES ($1,$2,$3,$4)', [id, r.rows[0].version, snap, proposalId]);
-  // 시행일 0시(UTC)에 깨운다. 서버 시간대로 아직 그 날이 아니면 작업이 한 시간 뒤로 미룬다.
-  const delay = Math.max(0, Date.parse(`${from}T00:00:00Z`) - Date.now());
-  await enqueue(c, 'supersede_at', { unit_id: id, by: byId, from, proposal_id: proposalId }, delay);
+  await enqueueScheduledSupersede(c, id, byId, from, proposalId);
   await audit(c, actor, 'supersede_scheduled', id, { proposal_id: proposalId, superseded_by: byId, from, valid_until: r.rows[0].valid_until, version: r.rows[0].version });
 }
 
+/** 시행일에 대체하는 작업을 넣는다. 이미 같은 단위의 예약이 있으면 넣지 않는다(백업을 다시 가져올 때). */
+export async function enqueueScheduledSupersede(c: Tx | null, id: string, byId: string, from: string, proposalId: string | null): Promise<boolean> {
+  const q = c ?? db();
+  const exists = (await q.query(`SELECT 1 FROM jobs WHERE kind = 'supersede_at' AND status IN ('queued','running') AND payload->>'unit_id' = $1`, [id])).rows.length > 0;
+  if (exists) return false;
+  // 시행일 0시(UTC)에 깨운다. 서버 시간대로 아직 그 날이 아니면 작업이 한 시간 뒤로 미룬다.
+  const delay = Math.max(0, Date.parse(`${from}T00:00:00Z`) - Date.now());
+  await enqueue(c, 'supersede_at', { unit_id: id, by: byId, from, proposal_id: proposalId }, delay);
+  return true;
+}
+
+/** 예약된 대체 목록(단위 id → 바뀔 단위와 시행일). 내보내기가 쓴다. */
+export async function scheduledSupersedes(): Promise<Map<string, { id: string; date: string }>> {
+  const rows = (
+    await db().query<{ unit_id: string; by: string; from: string }>(
+      `SELECT payload->>'unit_id' AS unit_id, payload->>'by' AS by, payload->>'from' AS "from" FROM jobs WHERE kind = 'supersede_at' AND status IN ('queued','running')`
+    )
+  ).rows;
+  return new Map(rows.map(r => [r.unit_id, { id: r.by, date: r.from }]));
+}
+
 /** 예약한 대체를 시행일에 반영한다. 그사이 상황이 바뀌었으면(기존 단위의 유효 기간을 늘렸거나 새 단위가 현행이 아니면) 대체하지 않는다. */
-export async function applyScheduledSupersede(job: { unit_id: string; by: string; from: string; proposal_id: string }): Promise<'done' | 'later' | 'skipped'> {
+export async function applyScheduledSupersede(job: { unit_id: string; by: string; from: string; proposal_id: string | null }): Promise<'done' | 'later' | 'skipped'> {
   if (localDate() < job.from) return 'later';
   return tx(async c => {
     const u = (await c.query<{ status: string; valid_until: string | null }>(`SELECT status, valid_until::text FROM units WHERE id = $1 FOR UPDATE`, [job.unit_id])).rows[0];
@@ -863,7 +882,7 @@ export async function applyScheduledSupersede(job: { unit_id: string; by: string
 }
 
 /** 단위를 다른 단위로 대체한다. 새 버전과 이력을 남긴다. */
-async function supersedeUnit(c: Tx, id: string, byId: string, proposalId: string, actor: Actor): Promise<void> {
+async function supersedeUnit(c: Tx, id: string, byId: string, proposalId: string | null, actor: Actor): Promise<void> {
   const r = await c.query(
     `UPDATE units SET status = 'superseded', superseded_by = $2, version = version + 1, updated_by = $3, updated_at = now()
       WHERE id = $1 AND status = 'active' RETURNING version`,

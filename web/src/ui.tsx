@@ -10,7 +10,7 @@ export const TYPE_LABEL: Record<string, string> = {
 };
 export const STATUS_LABEL: Record<string, string> = {
   draft: '작성 중', proposed: '검토 대기', active: '현행', deprecated: '폐기', superseded: '대체됨',
-  pending: '검토 대기', approved: '승인', rejected: '반려', auto_approved: '자동 승인'
+  pending: '검토 대기', approved: '승인', rejected: '반려', auto_approved: '자동 승인', withdrawn: '철회'
 };
 export const ACTION_LABEL: Record<string, string> = { create: '신규', update: '수정', deprecate: '폐기' };
 

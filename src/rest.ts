@@ -5,7 +5,7 @@ import { db } from './db.js';
 import { config } from './config.js';
 import { authenticate, oauthEnabled } from './auth.js';
 import { catalog, getUnit, read, search } from './core/units.js';
-import { canReview, decide, getProposal, isOutdated, listProposals, propose, unitHistory } from './core/proposals.js';
+import { canReview, decide, getProposal, isOutdated, listProposals, propose, unitHistory, withdrawProposal } from './core/proposals.js';
 import { publishedPrompts, publishedSkills, skillZip } from './core/skills.js';
 import { connectionReport, usageSummary } from './core/usage.js';
 import { canReadGroups, isAdmin, loadDomains, effectiveReadGroups, ownsDomain } from './core/access.js';
@@ -161,7 +161,22 @@ export function restApi(): Hono<Env> {
       const u = await getUnit(p, uid);
       if (u) related[uid] = { title: u.title, summary: u.summary, status: u.status, domain: u.domain };
     }
-    return c.json({ proposal: pr, before: current ?? null, after, related, outdated: isOutdated(pr), can_review: pr.status === 'pending' && canReview(p, domains, pr) });
+    return c.json({
+      proposal: pr,
+      before: current ?? null,
+      after,
+      related,
+      outdated: isOutdated(pr),
+      can_review: pr.status === 'pending' && canReview(p, domains, pr),
+      can_withdraw: pr.status === 'pending' && pr.proposed_by?.user === p.user && p.scopes.includes('propose')
+    });
+  });
+
+  api.post('/proposals/:id/withdraw', async c => {
+    const p = P(c);
+    requireWrite(p);
+    const body = z.object({ note: z.string().max(2000).optional() }).parse(await c.req.json().catch(() => ({})));
+    return c.json(await withdrawProposal(p, c.req.param('id'), body.note));
   });
 
   api.post('/proposals/:id/decision', async c => {

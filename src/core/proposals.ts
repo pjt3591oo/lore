@@ -44,7 +44,7 @@ export interface ProposalRow {
   sources: unknown[];
   base_version: number | null;
   domain: string;
-  status: 'pending' | 'approved' | 'rejected' | 'auto_approved';
+  status: 'pending' | 'approved' | 'rejected' | 'auto_approved' | 'withdrawn';
   checks: Checks;
   proposed_by: Actor;
   reviewed_by: Actor | null;
@@ -511,9 +511,18 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
     checks.sensitive.length === 0 && !checks.security_review_required && (await isAutoApprovable(input.action, current, input.unit));
 
   if (p.auth !== 'system') {
-    const n = Number((await db().query(`SELECT count(*) FROM proposals WHERE status = 'pending' AND proposed_by->>'user' = $1`, [p.user])).rows[0].count);
+    // 대상이 그 사이 바뀌어 승인될 수 없는 수정 제안(낡은 제안)은 세지 않는다. 제안자가 어쩔 수 없이 한도에 갇히지 않게 한다.
+    const n = Number(
+      (
+        await db().query(
+          `SELECT count(*) FROM proposals pr LEFT JOIN units u ON u.id = pr.target_id
+            WHERE pr.status = 'pending' AND pr.proposed_by->>'user' = $1 AND NOT (pr.action = 'update' AND pr.base_version IS DISTINCT FROM u.version)`,
+          [p.user]
+        )
+      ).rows[0].count
+    );
     if (n >= config.maxPendingPerUser) {
-      throw new LoreError('rate_limited', `검토를 기다리는 제안이 이미 ${n}건이다.`, '앞선 제안이 검토된 뒤에 다시 제안한다. 같은 내용을 되풀이해 제안하지 않는다.');
+      throw new LoreError('rate_limited', `검토를 기다리는 제안이 이미 ${n}건이다.`, '앞선 제안이 검토된 뒤에 다시 제안한다. 같은 내용을 되풀이해 제안하지 않는다. 필요 없어진 제안은 뷰 페이지에서 철회한다.');
     }
   }
 
@@ -537,6 +546,20 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
     result_version = r.result_version;
   }
   return { proposal_id: id, status, checks, review_url: `${config.publicUrl}/review/${id}`, result_version };
+}
+
+/** 제안자가 검토 대기 중인 자기 제안을 거둔다. */
+export async function withdrawProposal(p: Principal, id: string, note?: string) {
+  if (!p.scopes.includes('propose')) throw new LoreError('forbidden', '제안 권한(propose)이 없는 토큰이다.', '');
+  return tx(async c => {
+    const pr = (await c.query('SELECT id, status, proposed_by FROM proposals WHERE id = $1 FOR UPDATE', [id])).rows[0];
+    if (!pr || pr.proposed_by?.user !== p.user) throw new LoreError('not_found', `철회할 수 있는 제안이 없다: ${id}`, '자기가 낸 제안만 철회할 수 있다.');
+    if (pr.status !== 'pending') throw new LoreError('conflict', `이미 처리된 제안이다(${pr.status}).`, '');
+    const actor = actorOf(p);
+    await c.query(`UPDATE proposals SET status = 'withdrawn', reviewed_by = $2, review_note = $3, decided_at = now() WHERE id = $1`, [id, actor, note ?? null]);
+    await audit(c, actor, 'withdraw', id, { note: note ?? null });
+    return { status: 'withdrawn' as const };
+  });
 }
 
 export async function getProposal(p: Principal, id: string): Promise<ProposalRow | undefined> {
@@ -829,18 +852,20 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
     if (merged.status !== 'superseded') merged.superseded_by = null;
     const full = unitInputSchema.parse({ ...merged, sources: merged.sources });
     if (pr.action === 'update') await guard(full, cur.id);
+    const humanReview = reviewer.user !== AUTO_REVIEWER;
     const { base, extra } = splitExtra(full);
     unitId = cur.id;
     version = cur.version + 1;
     await c.query(
       `UPDATE units SET type=$2, title=$3, summary=$4, body=$5, domain=$6, tags=$7, status=$8, superseded_by=$9, sources=$10, owner=$11,
           valid_from=$12, valid_until=$13, reviewed_at=$14, review_interval_days=$15, links=$16, extra=$17, version=$18, updated_by=$19,
-          updated_at=now(), search_text=$20, review_requested=NULL
+          updated_at=now(), search_text=$20, review_requested=CASE WHEN $21 THEN NULL ELSE review_requested END
         WHERE id=$1`,
       [unitId, base.type, base.title, base.summary, base.body, base.domain, base.tags ?? [], base.status ?? 'active', base.superseded_by ?? null,
         JSON.stringify(base.sources ?? []), base.owner, base.valid_from ?? null, base.valid_until ?? null,
-        pr.action === 'update' && patch.reviewed_at === undefined ? today : base.reviewed_at ?? today,
-        base.review_interval_days ?? null, JSON.stringify(base.links ?? []), extra, version, author, buildSearchText({ ...full, tags: full.tags ?? [] })]
+        // 자동 승인(태그·related 링크·깨진 출처 교체)은 사람이 내용을 본 것이 아니다. 재검토일과 재검토 요청을 그대로 둔다.
+        pr.action === 'update' && patch.reviewed_at === undefined ? (humanReview ? today : cur.reviewed_at) : base.reviewed_at ?? today,
+        base.review_interval_days ?? null, JSON.stringify(base.links ?? []), extra, version, author, buildSearchText({ ...full, tags: full.tags ?? [] }), humanReview]
     );
   }
   const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [unitId])).rows[0];

@@ -8,7 +8,7 @@ import { ACTION_LABEL, EmptyRow, ErrorBox, Field, Loadable, Muted, Notice, PageH
 import { FieldDiff } from './UnitDetail';
 
 const RELATION_LABEL: Record<string, string> = { duplicate: '같은 대상', contradicts: '모순', related: '관련(모순 없음)', unrelated: '무관' };
-const STATUSES = ['pending', 'approved', 'auto_approved', 'rejected', 'all'];
+const STATUSES = ['pending', 'approved', 'auto_approved', 'rejected', 'withdrawn', 'all'];
 
 export function ReviewQueue({ canPropose = true }: { canPropose?: boolean }) {
   const [sp, setSp] = useSearchParams();
@@ -405,7 +405,7 @@ export function ReviewDetail() {
               </Card>
             )}
             {p.status !== 'pending' && (
-              <Notice color={p.status === 'rejected' ? 'red' : 'green'}>
+              <Notice color={p.status === 'rejected' ? 'red' : p.status === 'withdrawn' ? 'gray' : 'green'}>
                 {STATUS_LABEL[p.status]} · {actorText(p.reviewed_by)} · {fmtDate(p.decided_at)} {p.review_note && `· ${p.review_note}`}
                 {p.result_version && p.target_id && (
                   <>
@@ -414,6 +414,25 @@ export function ReviewDetail() {
                   </>
                 )}
               </Notice>
+            )}
+            {r.can_withdraw && (
+              <Flex justify="end" mt="3">
+                <Button
+                  variant="soft"
+                  color="gray"
+                  onClick={async () => {
+                    setErr(null);
+                    try {
+                      await api(`/proposals/${id}/withdraw`, { method: 'POST', body: { note: note || undefined } });
+                      d.reload();
+                    } catch (x) {
+                      setErr(x as Error);
+                    }
+                  }}
+                >
+                  내 제안 철회
+                </Button>
+              </Flex>
             )}
             {err && <ErrorBox error={err} />}
           </article>

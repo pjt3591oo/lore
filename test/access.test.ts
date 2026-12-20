@@ -114,6 +114,26 @@ describe('자동 승인', () => {
     assert.deepEqual(after.sources.map((s: any) => s.url), ['https://example.com/handbook', 'https://example.com/new']);
   });
 
+  test('자동 승인된 수정은 재검토일과 재검토 요청을 지우지 않는다', async () => {
+    const id = await make('재검토 기다리는 단위');
+    // 재검토 기한이 지났고, 다른 단위의 개정과 어긋난다고 판정돼 재검토를 기다린다
+    await sql(`UPDATE units SET reviewed_at = '2025-01-01', review_requested = '{"by_unit":"x","proposal_id":"y","reason":"z","at":"2026-01-01"}' WHERE id = $1`, [id]);
+    const r = await update(bob, id, 1, { tags: ['태그만'] });
+    assert.equal(r.json.status, 'auto_approved', JSON.stringify(r.json));
+    const [row] = await sql('SELECT version, reviewed_at::text, review_requested FROM units WHERE id = $1', [id]);
+    assert.equal(row.version, 2);
+    assert.equal(row.reviewed_at, '2025-01-01', '태그를 붙였다고 내용을 다시 본 것은 아니다');
+    assert.ok(row.review_requested);
+    assert.equal((await api(port, bob, `/units/${id}`)).json.unit.stale, true);
+
+    // 사람이 승인한 수정은 재검토로 본다
+    const p = await update(bob, id, 2, { summary: '다시 확인한 요약이다.' });
+    await decide(alice, p.json.proposal_id, { decision: 'approve' });
+    const [after] = await sql('SELECT reviewed_at::text, review_requested FROM units WHERE id = $1', [id]);
+    assert.notEqual(after.reviewed_at, '2025-01-01');
+    assert.equal(after.review_requested, null);
+  });
+
   test('태그에 민감정보가 있으면 자동 승인하지 않고 검사 결과에 남긴다', async () => {
     const id = await make('민감 태그 대상');
     const r = await update(bob, id, 1, { tags: ['password=hunter2hunter2'] });
@@ -140,6 +160,30 @@ describe('검토 큐 한도', () => {
     await decide(alice, other.json.proposal_id, { decision: 'reject' });
     await decide(alice, ids[0]!, { decision: 'reject' });
     assert.equal((await create(carol, { title: '한도가 풀린 뒤 제안' })).status, 200);
+  });
+
+  test('제안자는 자기 대기 제안을 철회해 한도를 비우고, 낡은 수정 제안은 한도에 세지 않는다', async () => {
+    // 앞 테스트로 carol은 다시 한도에 찼다
+    assert.equal((await create(carol, { title: '철회 전 넘침' })).status, 429);
+    const mine = (await api(port, carol, '/proposals?status=pending')).json.filter((x: any) => x.proposed_by.user === 'carol');
+    const target = mine[0].id;
+    const view = await api(port, carol, `/proposals/${target}`);
+    assert.equal(view.json.can_withdraw, true);
+    assert.equal((await api(port, bob, `/proposals/${target}/withdraw`, { method: 'POST', body: {} })).status, 404, '남의 제안은 철회하지 못한다');
+    const w = await api(port, carol, `/proposals/${target}/withdraw`, { method: 'POST', body: { note: '필요 없어졌다' } });
+    assert.equal(w.status, 200, JSON.stringify(w.json));
+    assert.equal((await api(port, carol, `/proposals/${target}`)).json.proposal.status, 'withdrawn');
+    assert.equal((await decide(alice, target)).status, 409, '철회한 제안은 승인되지 않는다');
+    assert.equal((await api(port, carol, `/proposals/${target}/withdraw`, { method: 'POST', body: {} })).status, 409);
+
+    // 낡은 수정 제안: 대상이 그 사이 바뀌어 승인될 수 없다
+    const id = await make('낡은 제안 대상');
+    const stale = await update(carol, id, 1, { summary: 'carol의 고친 요약이다.' });
+    assert.equal(stale.status, 200, JSON.stringify(stale.json));
+    assert.equal((await create(carol, { title: '한도 넘침 확인' })).status, 429);
+    const p2 = await update(bob, id, 1, { summary: 'bob이 먼저 고친 요약이다.' });
+    await decide(alice, p2.json.proposal_id, { decision: 'approve' });
+    assert.equal((await create(carol, { title: '낡은 제안은 세지 않는다' })).status, 200);
   });
 });
 

@@ -74,7 +74,8 @@ export function renderTemplate(template: string, args: Record<string, string>): 
 export async function promptGet(p: Principal, name: string, args: Record<string, string> = {}) {
   const pr = (await publishedPrompts(p)).find(x => x.extra.prompt_name === name);
   if (!pr) throw new LoreError('not_found', `프롬프트를 찾을 수 없다: ${name}`, "lore_catalog에 type: 'prompt'를 주어 프롬프트 목록을 본다.");
-  const missing = (pr.extra.arguments ?? []).filter(a => a.required && !(Object.hasOwn(args, a.name) && args[a.name])).map(a => a.name);
+  // 공백뿐인 값은 빈 값과 같다(" 을 리뷰한다"처럼 빈자리가 든 메시지가 나가지 않게)
+  const missing = (pr.extra.arguments ?? []).filter(a => a.required && !(Object.hasOwn(args, a.name) && String(args[a.name]).trim())).map(a => a.name);
   if (missing.length) throw new LoreError('invalid_argument', `필수 인자가 없다: ${missing.join(', ')}`, '');
   return {
     prompt: { id: pr.id, name, title: pr.title, version: pr.version },

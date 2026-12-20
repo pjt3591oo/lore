@@ -77,6 +77,7 @@ test('필수 인자가 빠진 프롬프트는 채우지 않는다', async () => 
   await make(fin, { type: 'prompt', prompt_name: 'needs-x', title: '필수 인자 프롬프트', template: '값: {{x}}', arguments: [{ name: 'x', required: true }], domain: 'engineering', owner: 'platform-team' });
   assert.equal((await call(bobMcp, 'lore_prompt_get', { name: 'needs-x', arguments: {} })).error?.code, 'invalid_argument');
   assert.equal((await call(bobMcp, 'lore_prompt_get', { name: 'needs-x', arguments: { x: '' } })).error?.code, 'invalid_argument');
+  assert.equal((await call(bobMcp, 'lore_prompt_get', { name: 'needs-x', arguments: { x: '  \t ' } })).error?.code, 'invalid_argument', '공백뿐인 값도 빠진 것으로 본다');
   assert.match((await call(bobMcp, 'lore_prompt_get', { name: 'needs-x', arguments: { x: '{{x}}' } })).data.messages[0].content.text, /값: \{\{x\}\}/);
 });
 

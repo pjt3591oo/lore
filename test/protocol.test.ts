@@ -6,6 +6,8 @@ import type { Client } from '@modelcontextprotocol/client';
 import pg from 'pg';
 import { TEST_DB, api, baseEnv, call, cli, issue, mcpClient, modern, resetDb, startServer } from './helpers.js';
 import { renderTemplate } from '../src/core/skills.js';
+import { toolError } from '../src/mcp.js';
+import { LoreError } from '../src/core/types.js';
 
 const port = 19440 + Math.floor(Math.random() * 30);
 // 본문 제한을 1 MiB로 낮춰 시험한다
@@ -79,6 +81,16 @@ test('필수 인자가 빠진 프롬프트는 채우지 않는다', async () => 
   assert.equal((await call(bobMcp, 'lore_prompt_get', { name: 'needs-x', arguments: { x: '' } })).error?.code, 'invalid_argument');
   assert.equal((await call(bobMcp, 'lore_prompt_get', { name: 'needs-x', arguments: { x: '  \t ' } })).error?.code, 'invalid_argument', '공백뿐인 값도 빠진 것으로 본다');
   assert.match((await call(bobMcp, 'lore_prompt_get', { name: 'needs-x', arguments: { x: '{{x}}' } })).data.messages[0].content.text, /값: \{\{x\}\}/);
+  // 에이전트가 흔히 숫자나 불리언으로 넘긴다
+  assert.equal((await call(bobMcp, 'lore_prompt_get', { name: 'needs-x', arguments: { x: 3 } })).data.messages[0].content.text, '값: 3');
+  assert.equal((await call(bobMcp, 'lore_prompt_get', { name: 'needs-x', arguments: { x: false } })).data.messages[0].content.text, '값: false');
+});
+
+test('예상하지 못한 오류는 내부 메시지를 숨기고 internal로 알린다', () => {
+  const e = toolError(new Error('relation "units" does not exist'));
+  assert.equal(e.code, 'internal');
+  assert.equal(e.message.includes('relation'), false);
+  assert.equal(toolError(new LoreError('not_found', 'x', '')).code, 'not_found');
 });
 
 test('사용 로그에는 긴 인자를 잘라 남긴다', async () => {

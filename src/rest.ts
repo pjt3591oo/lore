@@ -17,7 +17,7 @@ import type { Checks } from './core/proposals.js';
 
 type Env = { Variables: { principal: Principal } };
 
-const STATUS: Record<string, number> = { not_found: 404, invalid_argument: 400, too_many_ids: 400, conflict: 409, rate_limited: 429, forbidden: 403, unauthorized: 401 };
+const STATUS: Record<string, number> = { not_found: 404, invalid_argument: 400, too_many_ids: 400, conflict: 409, rate_limited: 429, forbidden: 403, unauthorized: 401, internal: 500 };
 
 export function restApi(): Hono<Env> {
   const api = new Hono<Env>();

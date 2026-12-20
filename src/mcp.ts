@@ -19,6 +19,16 @@ export interface LoreContext extends McpRequestContext {
 }
 
 /** 도구 실행을 감싸 결과 형식, 오류 형식, 사용 로그를 통일한다. */
+/**
+ * 도구 오류를 에이전트에게 줄 형식으로 바꾼다. 입력 오류는 무엇이 틀렸는지 알려 주고,
+ * 그 밖의 오류(DB 장애, 버그)는 internal로 묶어 SQL 같은 내부 메시지를 내보내지 않는다(REST와 같은 규칙).
+ */
+export function toolError(e: unknown): LoreError {
+  if (e instanceof LoreError) return e;
+  if (e instanceof z.ZodError) return new LoreError('invalid_argument', e.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; '), '');
+  return new LoreError('internal', '서버 내부 오류다.', '잠시 뒤 다시 시도한다. 계속되면 Lore 관리자에게 알린다.');
+}
+
 async function run(
   p: Principal,
   tool: string,
@@ -29,15 +39,11 @@ async function run(
   try {
     const { data, count, unitIds } = await fn();
     await logToolCall({ user: p.user, client: p.client ?? null, tool, args, result_count: count ?? null, unit_ids: unitIds ?? [], error_code: null, duration_ms: Date.now() - t0 });
-    return { structuredContent: data, content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
+    // 글 형태 결과는 structuredContent를 읽지 못하는 클라이언트용이다. 에이전트 문맥을 아끼도록 들여쓰지 않는다.
+    return { structuredContent: data, content: [{ type: 'text', text: JSON.stringify(data) }] };
   } catch (e) {
-    const err =
-      e instanceof LoreError
-        ? e
-        : e instanceof z.ZodError
-          ? new LoreError('invalid_argument', e.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; '), '')
-          : new LoreError('invalid_argument', (e as Error).message, '');
-    if (!(e instanceof LoreError) && !(e instanceof z.ZodError)) console.error(`[${tool}]`, e);
+    const err = toolError(e);
+    if (err.code === 'internal') console.error(`[${tool}]`, e);
     await logToolCall({ user: p.user, client: p.client ?? null, tool, args, result_count: null, unit_ids: [], error_code: err.code, duration_ms: Date.now() - t0 });
     return { isError: true, content: [{ type: 'text', text: JSON.stringify({ error: err.toJSON() }) }] };
   }
@@ -163,13 +169,16 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
     {
       title: '프롬프트 채우기',
       description: "프롬프트를 인자로 채워 완성된 메시지 목록을 돌려준다. 프롬프트 목록은 lore_catalog에 type: 'prompt'.",
-      inputSchema: z.object({ name: z.string().max(64).describe('프롬프트 이름(prompt_name)'), arguments: z.record(z.string().max(64), z.string().max(20_000)).optional() }),
+      inputSchema: z.object({ name: z.string().max(64).describe('프롬프트 이름(prompt_name)'), arguments: z
+          .record(z.string().max(64), z.union([z.string().max(20_000), z.number(), z.boolean()]))
+          .optional()
+          .describe('템플릿 인자. 값은 글자로 바꿔 넣는다(숫자 3 → "3")') }),
       outputSchema: z.object({ prompt: anyObj, messages: z.array(anyObj) }),
       annotations: RO
     },
     async args =>
       run(p, 'lore_prompt_get', args, async () => {
-        const r = await promptGet(p, args.name, args.arguments);
+        const r = await promptGet(p, args.name, args.arguments && Object.fromEntries(Object.entries(args.arguments).map(([k, v]) => [k, String(v)])));
         return { data: r, count: 1, unitIds: [r.prompt.id] };
       })
   );

@@ -147,7 +147,8 @@ export type ErrorCode =
   | 'conflict'
   | 'rate_limited'
   | 'forbidden'
-  | 'unauthorized';
+  | 'unauthorized'
+  | 'internal';
 
 export class LoreError extends Error {
   constructor(

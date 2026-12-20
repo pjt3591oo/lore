@@ -3,7 +3,8 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChildProcess } from 'node:child_process';
 import type { Client } from '@modelcontextprotocol/client';
-import { api, baseEnv, call, cli, issue, mcpClient, resetDb, startServer } from './helpers.js';
+import pg from 'pg';
+import { TEST_DB, api, baseEnv, call, cli, issue, mcpClient, resetDb, startServer } from './helpers.js';
 
 const port = 19680 + Math.floor(Math.random() * 30);
 const env = baseEnv(port, { LORE_LAUNCH_DATE: '2020-01-01', LORE_LLM_URL: '' });
@@ -74,4 +75,56 @@ test('읽을 수 없는 단위를 가리키는 링크는 id도 보이지 않는�
   assert.deepEqual(asHr.links, []);
   const r = await call(agent, 'lore_read', { ids: [L], include_links: true });
   assert.equal(JSON.stringify(r.data).includes(S), false);
+});
+
+async function sql(q: string, params: unknown[] = []) {
+  const c = new pg.Client({ connectionString: TEST_DB });
+  await c.connect();
+  try {
+    return (await c.query(q, params)).rows;
+  } finally {
+    await c.end();
+  }
+}
+
+test('앞날부터 시행되는 개정으로 대체하면 기존 단위는 시행 전날까지 현행이고, 시행일에 대체된다', async () => {
+  const next = `${new Date().getUTCFullYear() + 1}-03-01`;
+  const old = await make(hr, { title: '경조 휴가 일수', summary: '결혼 경조 휴가는 5일이다.', body: '본인 결혼 시 경조 휴가 5일을 준다.' });
+  const neu = await make(hr, { title: '경조 휴가 일수 개정', summary: '결혼 경조 휴가는 7일이다.', body: '본인 결혼 시 경조 휴가 7일을 준다.', valid_from: next }, [old]);
+
+  // 오늘은 기존 단위가 시행 중이다: 현행으로 검색되고, 시행 전날로 끝난다
+  const [o] = await sql(`SELECT status, valid_until::text, superseded_by, version FROM units WHERE id = $1`, [old]);
+  assert.equal(o.status, 'active');
+  assert.equal(o.superseded_by, null);
+  assert.equal(o.valid_until, `${new Date().getUTCFullYear() + 1}-02-28`);
+  assert.equal(o.version, 2, '줄인 유효 기간은 새 버전으로 남는다');
+  const found = await call(agent, 'lore_search', { query: '경조 휴가', limit: 10 });
+  const byId = new Map(found.data.results.map((x: any) => [x.id, x]));
+  assert.equal((byId.get(old) as any)?.in_effect, true);
+  assert.equal((byId.get(neu) as any)?.in_effect, false);
+  const [job] = await sql(`SELECT payload, run_after > now() AS later FROM jobs WHERE kind = 'supersede_at' AND payload->>'unit_id' = $1`, [old]);
+  assert.equal(job.payload.by, neu);
+  assert.equal(job.later, true);
+
+  // 시행일이 왔다고 치고 작업을 돌린다
+  await sql(`UPDATE units SET valid_until = '2020-01-01', valid_from = NULL WHERE id = $1`, [old]);
+  await sql(`UPDATE units SET valid_from = '2020-01-02' WHERE id = $1`, [neu]);
+  await sql(`UPDATE jobs SET payload = payload || '{"from":"2020-01-02"}', run_after = now() WHERE kind = 'supersede_at' AND payload->>'unit_id' = $1`, [old]);
+  cli(env, 'jobs');
+  const [after] = await sql(`SELECT status, superseded_by FROM units WHERE id = $1`, [old]);
+  assert.deepEqual(after, { status: 'superseded', superseded_by: neu });
+});
+
+test('예약한 대체는 그사이 기존 단위의 유효 기간을 늘렸으면 하지 않는다', async () => {
+  const next = `${new Date().getUTCFullYear() + 1}-04-01`;
+  const old = await make(hr, { title: '재택 근무 일수', summary: '주 2일 재택한다.', body: '재택 근무는 주 2일까지다.' });
+  const neu = await make(hr, { title: '재택 근무 일수 개정', summary: '주 3일 재택한다.', body: '재택 근무는 주 3일까지다.', valid_from: next }, [old]);
+  // 개정 시행이 미뤄져 기존 단위의 유효 기간을 지웠다
+  await sql(`UPDATE units SET valid_until = NULL WHERE id = $1`, [old]);
+  await sql(`UPDATE jobs SET payload = payload || '{"from":"2020-01-02"}', run_after = now() WHERE kind = 'supersede_at' AND payload->>'unit_id' = $1`, [old]);
+  cli(env, 'jobs');
+  const [after] = await sql(`SELECT status FROM units WHERE id = $1`, [old]);
+  assert.equal(after.status, 'active');
+  const [log] = await sql(`SELECT detail FROM audit_log WHERE action = 'supersede_skipped' AND target = $1`, [old]);
+  assert.equal(log.detail.by, neu);
 });

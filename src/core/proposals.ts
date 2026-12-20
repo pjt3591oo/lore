@@ -805,7 +805,13 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     }
 
     const { unitId, version } = await apply(c, pr, patch, pr.proposed_by, actor, d.unit_id);
-    for (const sid of supersede) await supersedeUnit(c, sid, unitId, pr.id, actor);
+    // 새 단위가 앞날부터 시행되면 기존 단위를 지금 대체하지 않는다. 지금 대체하면 오늘 시행 중인 규정이 검색에서 사라지고
+    // 아직 시행 전인 규정만 남는다. 기존 단위는 시행 전날까지 유효하게 두고 시행일에 대체한다.
+    const startsLater = candidate?.valid_from && candidate.valid_from > localDate() ? candidate.valid_from : undefined;
+    for (const sid of supersede) {
+      if (startsLater) await scheduleSupersede(c, sid, unitId, startsLater, pr.id, actor);
+      else await supersedeUnit(c, sid, unitId, pr.id, actor);
+    }
     // 개정과 어긋난다고 판정된 단위에 재검토 요청을 붙인다. 그 단위가 다시 반영될 때까지 검색에서 stale로 보인다.
     for (const j of contradicting) {
       const req: ReviewRequest = { by_unit: unitId, proposal_id: pr.id, reason: j.reason, at: new Date().toISOString() };
@@ -818,6 +824,41 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
       unit_id: unitId, version, edits: d.edits ?? null, supersede, acknowledge_conflicts: !!d.acknowledge_conflicts
     });
     return { status, result_version: version, unit_id: unitId };
+  });
+}
+
+/**
+ * 앞날부터 시행되는 단위로 대체할 때: 기존 단위의 valid_until을 시행 전날로 줄여 새 버전으로 남기고,
+ * 시행일에 대체하는 작업(supersede_at)을 예약한다. 그사이 두 단위는 유효 기간이 겹치지 않아 모순이 아니다.
+ */
+async function scheduleSupersede(c: Tx, id: string, byId: string, from: string, proposalId: string, actor: Actor): Promise<void> {
+  const r = await c.query(
+    `UPDATE units SET valid_until = LEAST(COALESCE(valid_until, $2::date - 1), $2::date - 1), version = version + 1, updated_by = $3, updated_at = now()
+      WHERE id = $1 AND status = 'active' RETURNING version, valid_until::text`,
+    [id, from, actor]
+  );
+  if (!r.rows[0]) throw new LoreError('conflict', `supersede 대상이 현행이 아니다: ${id}`, '');
+  const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [id])).rows[0];
+  await c.query('INSERT INTO unit_versions (unit_id, version, snapshot, proposal_id) VALUES ($1,$2,$3,$4)', [id, r.rows[0].version, snap, proposalId]);
+  // 시행일 0시(UTC)에 깨운다. 서버 시간대로 아직 그 날이 아니면 작업이 한 시간 뒤로 미룬다.
+  const delay = Math.max(0, Date.parse(`${from}T00:00:00Z`) - Date.now());
+  await enqueue(c, 'supersede_at', { unit_id: id, by: byId, from, proposal_id: proposalId }, delay);
+  await audit(c, actor, 'supersede_scheduled', id, { proposal_id: proposalId, superseded_by: byId, from, valid_until: r.rows[0].valid_until, version: r.rows[0].version });
+}
+
+/** 예약한 대체를 시행일에 반영한다. 그사이 상황이 바뀌었으면(기존 단위의 유효 기간을 늘렸거나 새 단위가 현행이 아니면) 대체하지 않는다. */
+export async function applyScheduledSupersede(job: { unit_id: string; by: string; from: string; proposal_id: string }): Promise<'done' | 'later' | 'skipped'> {
+  if (localDate() < job.from) return 'later';
+  return tx(async c => {
+    const u = (await c.query<{ status: string; valid_until: string | null }>(`SELECT status, valid_until::text FROM units WHERE id = $1 FOR UPDATE`, [job.unit_id])).rows[0];
+    const b = (await c.query<{ status: string }>(`SELECT status FROM units WHERE id = $1`, [job.by])).rows[0];
+    const system: Actor = { kind: 'system', user: null } as Actor;
+    if (!u || u.status !== 'active' || b?.status !== 'active' || !u.valid_until || u.valid_until >= job.from) {
+      await audit(c, system, 'supersede_skipped', job.unit_id, { ...job, unit_status: u?.status ?? null, valid_until: u?.valid_until ?? null, by_status: b?.status ?? null });
+      return 'skipped';
+    }
+    await supersedeUnit(c, job.unit_id, job.by, job.proposal_id, system);
+    return 'done';
   });
 }
 

@@ -3,6 +3,7 @@ import { db } from '../db.js';
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
 import { enqueue } from './audit.js';
 import { config } from '../config.js';
+import { applyScheduledSupersede } from './proposals.js';
 import { lookup } from 'node:dns/promises';
 import { BlockList } from 'node:net';
 
@@ -40,6 +41,11 @@ const handlers: Record<string, Handler> = {
     if (!u || u.embedded_version === u.version) return;
     const [v] = await embed([unitEmbeddingText({ ...(u.extra ?? {}), ...u, aliases: u.extra?.aliases })]);
     await db().query('UPDATE units SET embedding = $2::vector, embedded_version = $3 WHERE id = $1 AND version = $3', [u.id, toVectorLiteral(v!), u.version]);
+  },
+
+  /** 앞날부터 시행되는 단위가 승인될 때 예약한 대체 */
+  async supersede_at(payload: { unit_id: string; by: string; from: string; proposal_id: string }) {
+    if ((await applyScheduledSupersede(payload)) === 'later') await enqueue(null, 'supersede_at', payload, 3600_000);
   },
 
   async check_sources(_payload: unknown, jobId: number) {

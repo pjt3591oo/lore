@@ -9,7 +9,7 @@ import { canReview, decide, getProposal, isOutdated, listProposals, propose, uni
 import { publishedPrompts, publishedSkills, skillZip } from './core/skills.js';
 import { connectionReport, usageSummary } from './core/usage.js';
 import { canReadGroups, isAdmin, loadDomains, effectiveReadGroups, ownsDomain } from './core/access.js';
-import { issueToken, listTokens, revokeToken, upsertPrincipal } from './core/tokens.js';
+import { disablePrincipal, issueToken, listTokens, revokeToken, upsertPrincipal } from './core/tokens.js';
 import { actorOf, audit } from './core/audit.js';
 import { proposeInputSchema, unitPatchSchema } from './core/schema.js';
 import { LoreError, UNIT_TYPES, type Principal } from './core/types.js';
@@ -258,6 +258,16 @@ export function restApi(): Hono<Env> {
     return c.json({ ok: true });
   });
 
+  api.post('/principals/:name/disable', async c => {
+    const p = P(c);
+    requireAdmin(p);
+    requireWrite(p);
+    const r = await disablePrincipal(c.req.param('name'));
+    if (!r.found) throw new LoreError('not_found', `사용자를 찾을 수 없다: ${c.req.param('name')}`, '');
+    await audit(null, actorOf(p), 'principal_disable', c.req.param('name'), { revoked: r.revoked });
+    return c.json({ ok: true, revoked: r.revoked });
+  });
+
   api.get('/tokens', async c => {
     const p = P(c);
     return c.json(await listTokens(isAdmin(p) && c.req.query('all') === 'true' ? undefined : p.user));
@@ -269,17 +279,18 @@ export function restApi(): Hono<Env> {
     // 가진 범위보다 넓은 토큰은 만들 수 없다(읽기 전용 토큰으로 제안 토큰을 만드는 것을 막는다)
     if (b.scopes.some(s => !p.scopes.includes(s))) throw new LoreError('forbidden', '지금 토큰에 없는 범위는 발급할 수 없다.', '');
     const user = b.user && b.user !== p.user ? (requireAdmin(p), b.user) : p.user;
-    const t = await issueToken(user, b.label, b.scopes);
+    // 토큰으로 로그인해 발급하면 그 토큰에 묶는다(더 오래 살지 못하고 함께 회수된다)
+    const t = await issueToken(user, b.label, b.scopes, p.auth === 'pat' ? p.token_id : undefined);
     await audit(null, actorOf(p), 'token_issue', t.id, { user, scopes: b.scopes });
     return c.json(t);
   });
 
   api.delete('/tokens/:id', async c => {
     const p = P(c);
-    const ok = await revokeToken(c.req.param('id'), isAdmin(p) ? undefined : p.user);
-    if (!ok) throw new LoreError('not_found', '회수할 토큰이 없다.', '');
-    await audit(null, actorOf(p), 'token_revoke', c.req.param('id'));
-    return c.json({ ok: true });
+    const revoked = await revokeToken(c.req.param('id'), isAdmin(p) ? undefined : p.user);
+    if (!revoked.length) throw new LoreError('not_found', '회수할 토큰이 없다.', '');
+    await audit(null, actorOf(p), 'token_revoke', c.req.param('id'), revoked.length > 1 ? { with_children: revoked.slice(1) } : undefined);
+    return c.json({ ok: true, revoked });
   });
 
   api.get('/audit', async c => {

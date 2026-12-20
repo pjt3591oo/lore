@@ -242,7 +242,8 @@ function Tokens({ me }: { me: { user: string; admin: boolean; can_propose?: bool
                         <AlertDialog.Content maxWidth="420px">
                           <AlertDialog.Title>토큰을 회수할까?</AlertDialog.Title>
                           <AlertDialog.Description size="2">
-                            “{r.label}” 토큰을 쓰는 클라이언트는 바로 연결이 끊긴다. 되돌릴 수 없다.
+                            “{r.label}” 토큰을 쓰는 클라이언트는 바로 연결이 끊긴다.
+                            {rows.some(x => x.parent_id === r.id && x.state === 'active') && ' 이 토큰으로 로그인해 발급한 토큰도 함께 회수된다.'} 되돌릴 수 없다.
                           </AlertDialog.Description>
                           <Flex gap="3" mt="4" justify="end">
                             <AlertDialog.Cancel>

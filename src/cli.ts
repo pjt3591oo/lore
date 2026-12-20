@@ -3,12 +3,12 @@ import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, existsSy
 import { join, relative, dirname, sep, basename } from 'node:path';
 import { parse as parseYaml, stringify as toYaml } from 'yaml';
 import { closeDb, db, migrate } from './db.js';
-import { issueToken, listTokens, revokeToken, upsertPrincipal, PAT_TTL_DAYS, type Scope } from './core/tokens.js';
+import { disablePrincipal, issueToken, listTokens, revokeToken, upsertPrincipal, PAT_TTL_DAYS, type Scope } from './core/tokens.js';
 import { connectionReport } from './core/usage.js';
 import { propose, decide } from './core/proposals.js';
 import { search, getUnit } from './core/units.js';
 import { drainJobs } from './core/jobs.js';
-import { enqueue } from './core/audit.js';
+import { audit, enqueue } from './core/audit.js';
 import { judgeEnabled, judgeRelations, type JudgeUnit, type Relation } from './core/judge.js';
 import { config } from './config.js';
 import { stableJson, localDate } from './core/util.js';
@@ -377,6 +377,12 @@ async function main(argv: string[]) {
         const name = rest[0] ?? fail('이름이 필요하다');
         await upsertPrincipal(name, csv(flag(rest, 'groups')) ?? []);
         console.log(`사용자: ${name} 그룹 ${flag(rest, 'groups') ?? '(없음)'}`);
+      } else if (sub === 'disable') {
+        const name = rest[0] ?? fail('이름이 필요하다');
+        const r = await disablePrincipal(name);
+        if (!r.found) fail(`사용자를 찾을 수 없다: ${name}`);
+        await audit(null, { kind: 'system', user: 'cli' }, 'principal_disable', name, { revoked: r.revoked });
+        console.log(`사용자 ${name}: 그룹을 비우고 토큰 ${r.revoked.length}개 회수`);
       } else console.table((await db().query('SELECT name, groups FROM principals ORDER BY name')).rows);
       return;
     case 'token': {
@@ -391,7 +397,8 @@ async function main(argv: string[]) {
         console.log(t.token);
       } else if (sub === 'revoke') {
         const id = rest[0] ?? fail('토큰 id가 필요하다');
-        console.log((await revokeToken(id)) ? `회수: ${id}` : `회수할 활성 토큰이 없다: ${id}`);
+        const revoked = await revokeToken(id);
+        console.log(revoked.length ? `회수: ${revoked.join(', ')}` : `회수할 활성 토큰이 없다: ${id}`);
       } else console.table((await listTokens()).map(t => ({ id: t.id, user: t.user, label: t.label, scopes: t.scopes.join(','), state: t.state, expires: new Date(t.expires_at).toISOString().slice(0, 10) })));
       return;
     }

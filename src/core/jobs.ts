@@ -3,7 +3,7 @@ import { db } from '../db.js';
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
 import { enqueue } from './audit.js';
 import { config } from '../config.js';
-import { applyScheduledSupersede } from './proposals.js';
+import { applyScheduledSupersede, recheckUnit } from './proposals.js';
 import { lookup } from 'node:dns/promises';
 import { BlockList } from 'node:net';
 
@@ -48,6 +48,14 @@ const handlers: Record<string, Handler> = {
     if ((await applyScheduledSupersede(payload)) === 'later') await enqueue(null, 'supersede_at', payload, 3600_000);
   },
 
+  /** 판정 없이 반영됐거나 한꺼번에 가져온 단위의 관계를 다시 판정한다. 판정 서버가 돌아올 때까지 미룬다. */
+  async recheck(payload: { unit_id: string; version: number; proposal_id: string; since?: string; tries?: number }) {
+    if ((await recheckUnit(payload)) === 'later') {
+      const tries = (payload.tries ?? 0) + 1;
+      await enqueue(null, 'recheck', { ...payload, tries }, Math.min(60, 2 ** tries) * 60_000);
+    }
+  },
+
   async check_sources(_payload: unknown, jobId: number) {
     const urls = (await db().query<{ url: string }>(`SELECT DISTINCT s->>'url' AS url FROM units, jsonb_array_elements(sources) s WHERE status = 'active'`)).rows;
     for (const { url } of urls) {
@@ -77,13 +85,14 @@ const handlers: Record<string, Handler> = {
   }
 };
 
-/** 대기 중인 작업 하나를 집어 실행한다. 실행한 작업이 있으면 true */
-export async function runOneJob(): Promise<boolean> {
+/** 대기 중인 작업 하나를 집어 실행한다. 실행한 작업이 있으면 true. kinds를 주면 그 종류만 집는다. */
+export async function runOneJob(kinds?: string[]): Promise<boolean> {
   const job = (
     await db().query(
       `UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = now()
-        WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_after <= now() ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
-        RETURNING id, kind, payload, attempts`
+        WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_after <= now() AND ($1::text[] IS NULL OR kind = ANY($1)) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
+        RETURNING id, kind, payload, attempts`,
+      [kinds ?? null]
     )
   ).rows[0];
   if (!job) return false;
@@ -149,10 +158,10 @@ async function ensureSourceCheck(): Promise<void> {
   if (Number(n) === 0) await enqueue(null, 'check_sources', {}, 60_000);
 }
 
-export async function drainJobs(max = 1000): Promise<number> {
+export async function drainJobs(max = 1000, kinds?: string[]): Promise<number> {
   await repairJobs();
   let n = 0;
-  while (n < max && (await runOneJob())) n++;
+  while (n < max && (await runOneJob(kinds))) n++;
   return n;
 }
 

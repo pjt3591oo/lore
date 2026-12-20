@@ -88,10 +88,14 @@ export interface Unit extends UnitExtra {
 }
 
 export interface ReviewRequest {
+  /** 이 단위와 어긋나는(또는 같은 대상을 다루는) 다른 단위 */
   by_unit: string;
   proposal_id: string;
   reason: string;
   at: string;
+  /** 반영한 뒤 다시 판정해서 붙은 요청(recheck). 없으면 다른 단위의 개정이 붙인 요청이다. */
+  recheck?: boolean;
+  relation?: 'contradicts' | 'duplicate';
 }
 
 export interface SearchHit {

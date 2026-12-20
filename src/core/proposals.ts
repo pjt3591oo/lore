@@ -284,7 +284,8 @@ function mergedCandidate(current: Unit, patch: UnitPatch): UnitInput {
  * 제목·임베딩 유사도로 중복·충돌 후보를 찾는다. 호출자가 읽을 수 있는 도메인 안에서만 찾는다.
  * weak은 유사도가 기준에 못 미치지만 LLM 판정에 넘겨 볼 만한 단위다.
  */
-async function similarUnits(candidate: UnitInput, excludeId: string | null, readable: string[]): Promise<{ duplicates: string[]; conflicts: string[]; weak: string[] }> {
+async function similarUnits(candidate: UnitInput, excludeId: string | null, readable: string[]): Promise<{ duplicates: string[]; conflicts: string[]; weak: string[]; degraded?: boolean }> {
+  let degraded = false;
   const dup = new Set<string>();
   const conf = new Set<string>();
   const weak = new Set<string>();
@@ -332,6 +333,7 @@ async function similarUnits(candidate: UnitInput, excludeId: string | null, read
       }
     } catch (e) {
       console.error('[checks] embedding failed:', (e as Error).message);
+      degraded = true;
     }
   }
   for (const l of candidate.links ?? []) if (l.rel === 'contradicts') conf.add(l.target_id);
@@ -339,7 +341,7 @@ async function similarUnits(candidate: UnitInput, excludeId: string | null, read
   for (const x of [...dup, ...conf]) weak.delete(x);
   // 번호만 다른 제목처럼 비슷한 단위가 많은 묶음에서는 후보가 수십 개가 된다. 가까운 순으로 앞쪽만 남긴다.
   const top = (s: Set<string>) => [...s].slice(0, MAX_CANDIDATES);
-  return { duplicates: top(dup), conflicts: top(conf), weak: top(weak) };
+  return { duplicates: top(dup), conflicts: top(conf), weak: top(weak), degraded };
 }
 
 /** 이 유사도 이상인 단위는 후보가 아니어도 LLM 판정에 넘긴다(다른 도메인·유형에 저장된 같은 대상을 찾는다). */
@@ -357,9 +359,10 @@ const MAX_CANDIDATES = 10;
  */
 async function judgeSimilar(
   candidate: UnitInput,
-  sim: { duplicates: string[]; conflicts: string[]; weak: string[] },
+  sim: { duplicates: string[]; conflicts: string[]; weak: string[]; degraded?: boolean },
   known: Judgment[] = []
-): Promise<{ duplicates: string[]; conflicts: string[]; judgments?: Judgment[] }> {
+): Promise<{ duplicates: string[]; conflicts: string[]; judgments?: Judgment[]; degraded?: boolean }> {
+  // degraded: 판정이 켜져 있는데 임베딩이나 LLM 호출이 실패해 후보를 다 보지 못했다. 반영되면 나중에 다시 검사한다(recheck).
   if (!judgeEnabled()) return { duplicates: sim.duplicates, conflicts: sim.conflicts };
   const ids = [...sim.duplicates, ...sim.conflicts, ...sim.weak].slice(0, JUDGE_MAX_UNITS);
   const ask = ids.filter(id => !known.some(k => k.id === id));
@@ -367,7 +370,7 @@ async function judgeSimilar(
   if (ask.length) {
     const rows = (await db().query('SELECT id, type, title, summary, body, valid_from, valid_until FROM units WHERE id = ANY($1)', [ask])).rows;
     const r = await judgeRelations(candidate, ask.map(id => rows.find(x => x.id === id)).filter(Boolean));
-    if (!r) return { duplicates: sim.duplicates, conflicts: sim.conflicts };
+    if (!r) return { duplicates: sim.duplicates, conflicts: sim.conflicts, degraded: true };
     fresh = r;
   }
   const judgments = [...known.filter(k => ids.includes(k.id)), ...fresh];
@@ -383,7 +386,7 @@ async function judgeSimilar(
     else if (r === undefined && sim.duplicates.includes(id)) dup.add(id);
   }
   for (const c of conf) dup.delete(c);
-  return { duplicates: [...dup], conflicts: [...conf], judgments };
+  return { duplicates: [...dup], conflicts: [...conf], judgments, ...(sim.degraded ? { degraded: true } : {}) };
 }
 
 /** 운영 4주 뒤에만, tags 추가·related 링크 추가·깨진 출처 링크 교체만으로 이뤄진 update를 자동 승인한다. */
@@ -510,6 +513,7 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
       checks.judgments = sim.judgments;
       checks.judged_by = config.llmModel;
     }
+    if (sim.degraded) checks.warnings.push('임베딩이나 모순 판정 LLM을 부르지 못해 비슷한 단위를 다 보지 못했다. 승인할 때 다시 보고, 그때도 못 보면 반영한 뒤 다시 검사한다.');
     // 태그, 별칭, 절차 단계 같은 나머지 필드와 변경 이유, 출처도 함께 본다
     checks.sensitive = findSensitive([...allStrings(candidate), input.reason, ...allStrings(input.sources ?? [])].join('\n'));
     checks.security_review_required = scriptsChanged(input.action, current, candidate);
@@ -713,6 +717,8 @@ export interface Decision {
   unit_id?: string;
   /** 백업을 되살릴 때(시스템 전용): 대체 단위가 현행이 아니어도 받는다 */
   restore?: boolean;
+  /** 시스템 전용: 반영한 뒤 다른 단위와의 관계를 다시 판정한다. 한꺼번에 가져와 서로를 아직 보지 못한 단위에 쓴다. */
+  recheck?: boolean;
 }
 
 export async function decide(p: Principal, id: string, d: Decision): Promise<{ status: ProposalRow['status']; result_version: number | null; unit_id: string | null }> {
@@ -837,10 +843,12 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     // 후보를 그대로 둔 채 승인하면 같은 대상의 두 단위가 함께 현행이 되므로 검토자의 확인을 받는다.
     // 수정도 같다. 개정한 내용과 어긋나는 다른 단위가 남으면 검토자가 확인해야 하고, 그 단위에는 재검토 요청을 붙인다.
     let contradicting: Judgment[] = [];
+    let recheck = system && !!d.recheck;
     if ((pr.action === 'create' || pr.action === 'update') && candidate && (candidate.status ?? 'active') === 'active') {
       // 제안 때 받은 판정은 내용이 그대로일 때만 다시 쓴다(수정 후 승인이면 다시 판정한다)
       const known = d.decision === 'approve' ? pr.checks.judgments ?? [] : [];
       const sim = preSim ?? (await judgeSimilar(candidate, await similarUnits(candidate, pr.target_id ?? null, await readableDomains(p)), known));
+      if (sim.degraded) recheck = true;
       let open = [...new Set([...(pr.checks.duplicates ?? []), ...(pr.checks.conflicts ?? []), ...sim.duplicates, ...sim.conflicts])].filter(x => !supersede.includes(x) && x !== pr.target_id);
       // 수정은 LLM이 모순·중복이라고 판정한 후보만 확인을 받는다. 유사도만으로 고른 후보까지 막으면 고칠 때마다 확인이 붙는다.
       if (pr.action === 'update') {
@@ -864,6 +872,10 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     }
 
     const { unitId, version } = await apply(c, pr, patch, pr.proposed_by, actor, d.unit_id);
+    // 판정 없이(또는 일부 후보만 보고) 반영했다. 임베딩과 LLM이 돌아오면 다시 판정해 어긋나는 단위가 있으면 재검토 요청을 붙인다.
+    if (recheck && candidate && (candidate.status ?? 'active') === 'active' && judgeEnabled()) {
+      await enqueue(c, 'recheck', { unit_id: unitId, version, proposal_id: pr.id, since: new Date().toISOString() });
+    }
     // 새 단위가 앞날부터 시행되면 기존 단위를 지금 대체하지 않는다. 지금 대체하면 오늘 시행 중인 규정이 검색에서 사라지고
     // 아직 시행 전인 규정만 남는다. 기존 단위는 시행 전날까지 유효하게 두고 시행일에 대체한다.
     const startsLater = candidate?.valid_from && candidate.valid_from > localDate() ? candidate.valid_from : undefined;
@@ -943,6 +955,73 @@ export async function applyScheduledSupersede(job: { unit_id: string; by: string
       return 'skipped';
     }
     await supersedeUnit(c, job.unit_id, job.by, job.proposal_id, system);
+    return 'done';
+  });
+}
+
+/** 다시 검사를 그만두는 기한. 판정 서버가 이보다 오래 멈춰 있으면 작업을 실패로 남겨 운영자가 보게 한다. */
+const RECHECK_GIVE_UP_MS = 7 * 86_400_000;
+/** 다른 단위의 임베딩이 막 만들어지는 중이면 이만큼 기다린다(그래야 한꺼번에 들어온 단위끼리 서로를 본다) */
+const RECHECK_EMBED_WAIT_MINUTES = 10;
+
+/**
+ * 반영된 단위와 다른 단위의 관계를 다시 판정한다(recheck 작업).
+ * 반영할 때 LLM이나 임베딩이 실패했거나, 가져오기로 한꺼번에 들어와 서로를 보지 못한 단위가 대상이다.
+ * 모순·중복으로 판정된 현행 단위가 있으면 이 단위에 재검토 요청을 붙인다. 판정을 받지 못하면 'later'(나중에 다시).
+ */
+export async function recheckUnit(job: { unit_id: string; version: number; proposal_id: string; since?: string }): Promise<'done' | 'later' | 'skipped'> {
+  if (!judgeEnabled()) return 'skipped';
+  if (job.since && Date.now() - Date.parse(job.since) > RECHECK_GIVE_UP_MS) throw new Error(`${job.unit_id}: 7일 동안 다시 판정하지 못했다(LLM·임베딩 서버를 확인한다)`);
+  const row = (await db().query(`SELECT status, version, embedded_version FROM units WHERE id = $1`, [job.unit_id])).rows[0];
+  // 그사이 고쳐졌거나 폐기됐다. 새 버전은 반영될 때 따로 검사받는다.
+  if (!row || row.status !== 'active' || row.version !== job.version) return 'skipped';
+  if (embeddingsEnabled()) {
+    if (row.embedded_version !== row.version) return 'later';
+    const pending = (
+      await db().query(
+        `SELECT 1 FROM units WHERE id <> $1 AND status = 'active' AND embedded_version IS DISTINCT FROM version AND updated_at > now() - ($2 || ' minutes')::interval LIMIT 1`,
+        [job.unit_id, String(RECHECK_EMBED_WAIT_MINUTES)]
+      )
+    ).rowCount;
+    if (pending) return 'later';
+  }
+  const system: Principal = { user: AUTO_REVIEWER, groups: [], scopes: ['read'], auth: 'system' };
+  const u = await getUnit(system, job.unit_id);
+  if (!u) return 'skipped';
+  const all = (await db().query<{ path: string }>('SELECT path FROM domains')).rows.map(r => r.path);
+  const cand = unitToInput(u);
+  const sim = await judgeSimilar(cand, await similarUnits(cand, u.id, all));
+  if (sim.degraded) return 'later';
+  const found = (sim.judgments ?? []).filter(j => j.relation === 'contradicts' || j.relation === 'duplicate');
+  const ids = found.map(j => j.id);
+  // 현행이고, 이 단위 때문에 이미 재검토 요청을 받은 단위가 아니어야 한다(승인 때 이미 붙었다)
+  const others = ids.length
+    ? (await db().query<{ id: string; by: string | null }>(`SELECT id, review_requested->>'by_unit' AS by FROM units WHERE id = ANY($1) AND status = 'active'`, [ids])).rows
+    : [];
+  const flag = found
+    .filter(j => others.some(o => o.id === j.id && o.by !== u.id))
+    .sort((a, b) => (a.relation === b.relation ? 0 : a.relation === 'contradicts' ? -1 : 1));
+  const actor: Actor = { kind: 'system', user: null } as Actor;
+  return tx(async (c): Promise<'done'> => {
+    if (flag.length) {
+      const label = (j: Judgment) => `${j.id}${j.relation === 'contradicts' ? '와 어긋난다' : '와 같은 대상을 다룬다'}: ${j.reason}`;
+      const req: ReviewRequest = {
+        by_unit: flag[0]!.id,
+        proposal_id: job.proposal_id,
+        reason: flag.map(label).join(' / '),
+        at: new Date().toISOString(),
+        relation: flag[0]!.relation as 'contradicts' | 'duplicate',
+        recheck: true
+      };
+      // 다른 요청이 이미 붙어 있으면 덮어쓰지 않는다(먼저 붙은 요청도 소유자가 봐야 한다)
+      const r = await c.query(`UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND version = $3 AND review_requested IS NULL RETURNING id`, [
+        u.id,
+        JSON.stringify(req),
+        job.version
+      ]);
+      if (r.rowCount) await audit(c, actor, 'review_requested', u.id, { ...req, others: flag.map(j => j.id) });
+    }
+    await audit(c, actor, 'rechecked', u.id, { proposal_id: job.proposal_id, version: job.version, judged: (sim.judgments ?? []).length, flagged: flag.map(j => ({ id: j.id, relation: j.relation })) });
     return 'done';
   });
 }

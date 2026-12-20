@@ -101,6 +101,7 @@ async function importDir(dir: string, defaultOwner?: string) {
   const today = localDate();
 
   const similarNotes: string[] = [];
+  let rechecks = 0;
   /** 가리키는 단위(superseded_by, links)가 아직 안 들어와 미룬 파일. 나머지를 넣은 뒤 다시 시도한다. */
   let deferred: { unit: Record<string, any>; file: string; error: string }[] = [];
   /** 내보낸 파일에 적힌 예약 대체. 모든 단위를 넣은 뒤 되살린다. */
@@ -130,7 +131,11 @@ async function importDir(dir: string, defaultOwner?: string) {
       const r = existing
         ? await propose(SYSTEM, { action: 'update', target_id: existing.id, base_version: existing.version, unit: fields, reason: `가져오기: ${relative(dir, file)}`, sources: unit.sources?.length || !existing.sources.length ? sources : existing.sources }, { restore: true })
         : await propose(SYSTEM, { action: 'create', unit: { ...fields, sources }, reason: `가져오기: ${relative(dir, file)}`, sources }, { restore: true });
-      const applied = r.status === 'pending' ? await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import', acknowledge_conflicts: true, restore: true, unit_id: keepId }) : undefined;
+      // 사람이 쓴 파일(id 없음)은 같이 가져온 다른 파일을 아직 보지 못한 채 반영된다(그 파일들은 임베딩이 없다).
+      // 반영한 뒤 다시 판정해 어긋나는 단위에 재검토 요청을 붙인다. 내보낸 백업(id 있음)은 이미 검사받은 내용이라 다시 보지 않는다.
+      const recheck = typeof unit.id !== 'string';
+      const applied = r.status === 'pending' ? await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import', acknowledge_conflicts: true, restore: true, unit_id: keepId, recheck }) : undefined;
+      if (recheck && applied?.unit_id && judgeEnabled()) rechecks++;
       if (replacedOn?.id && replacedOn?.date) schedules.push({ file, unitId: existing?.id ?? applied?.unit_id ?? undefined, by: String(replacedOn.id), date: String(replacedOn.date instanceof Date ? replacedOn.date.toISOString().slice(0, 10) : replacedOn.date) });
       const similar = [...r.checks.duplicates, ...r.checks.conflicts];
       if (!existing && !keepId && similar.length) similarNotes.push(`${file}: 비슷한 기존 단위가 있다(${similar.join(', ')})`);
@@ -229,7 +234,8 @@ async function importDir(dir: string, defaultOwner?: string) {
     if (await enqueueScheduledSupersede(null, unitId, s.by, s.date, null)) rescheduled++;
   }
   if (rescheduled) console.log(`예약 대체 ${rescheduled}건을 되살렸다`);
-  await drainJobs();
+  // 임베딩만 여기서 만든다. 다시 판정(recheck)은 단위마다 LLM을 불러 오래 걸리므로 서버의 작업자가 이어서 한다.
+  await drainJobs(100_000, ['embed']);
   console.log(`가져오기: 신규 ${created}, 수정 ${updated}, 변경 없음 ${unchanged}, 문제 ${problems.length}`);
   for (const p of problems) console.log('  - ' + p);
   if (similarNotes.length) {
@@ -237,6 +243,8 @@ async function importDir(dir: string, defaultOwner?: string) {
     for (const n of similarNotes.slice(0, 10)) console.log('  - ' + n);
     if (similarNotes.length > 10) console.log(`  … 외 ${similarNotes.length - 10}건`);
   }
+  if (rechecks) console.log(`가져온 단위 ${rechecks}건을 서로 다시 판정한다(서버 작업자가 돈다. 바로 돌리려면 lore jobs). 어긋나는 단위는 재검토 요청이 붙어 사용 로그의 재검토 목록에 나온다.`);
+  else if (created + updated && !judgeEnabled()) console.log('모순 판정 LLM(LORE_LLM_URL)이 꺼져 있어 가져온 단위끼리의 모순은 제목·유사도로만 찾았다.');
 }
 
 function unitFrontmatter(u: Unit, replacedOn?: { id: string; date: string }): Record<string, unknown> {

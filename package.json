@@ -10,7 +10,7 @@
     "start": "node dist/server.js",
     "lore": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit && tsc -p web",
-    "test": "tsx --test --test-concurrency=1 test/lore.test.ts test/consistency.test.ts test/edge.test.ts test/restore.test.ts test/input.test.ts test/access.test.ts test/concurrency.test.ts test/visibility.test.ts test/protocol.test.ts test/transfer.test.ts test/webflow.test.ts test/lifetime.test.ts test/propagation.test.ts test/relations.test.ts test/maintenance.test.ts test/search.test.ts test/tokens.test.ts test/domains.test.ts test/limits.test.ts test/judge.test.ts",
+    "test": "tsx --test --test-concurrency=1 test/lore.test.ts test/consistency.test.ts test/edge.test.ts test/restore.test.ts test/input.test.ts test/access.test.ts test/concurrency.test.ts test/visibility.test.ts test/protocol.test.ts test/transfer.test.ts test/webflow.test.ts test/lifetime.test.ts test/propagation.test.ts test/relations.test.ts test/maintenance.test.ts test/search.test.ts test/tokens.test.ts test/domains.test.ts test/limits.test.ts test/recheck.test.ts test/judge.test.ts",
     "test:oauth": "tsx --test test/oauth.test.ts"
   },
   "type": "module",

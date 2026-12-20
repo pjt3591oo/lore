@@ -3,7 +3,7 @@ import { db } from '../db.js';
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
 import { enqueue } from './audit.js';
 import { config } from '../config.js';
-import { applyScheduledSupersede, recheckUnit } from './proposals.js';
+import { applyScheduledSupersede, propagateRevision, recheckUnit } from './proposals.js';
 import { lookup } from 'node:dns/promises';
 import { BlockList } from 'node:net';
 
@@ -56,6 +56,14 @@ const handlers: Record<string, Handler> = {
     }
   },
 
+  /** 반영된 개정과 어긋나는 다른 단위를 판정 상한 너머까지 찾아 재검토 요청을 붙인다 */
+  async propagate(payload: { unit_id: string; version: number; proposal_id: string; judged?: string[]; since?: string; tries?: number }) {
+    if ((await propagateRevision(payload)) === 'later') {
+      const tries = (payload.tries ?? 0) + 1;
+      await enqueue(null, 'propagate', { ...payload, tries }, Math.min(60, 2 ** tries) * 60_000);
+    }
+  },
+
   async check_sources(_payload: unknown, jobId: number) {
     const urls = (await db().query<{ url: string }>(`SELECT DISTINCT s->>'url' AS url FROM units, jsonb_array_elements(sources) s WHERE status = 'active'`)).rows;
     for (const { url } of urls) {
@@ -93,7 +101,9 @@ export async function runOneJob(kinds?: string[]): Promise<boolean> {
   const job = (
     await db().query(
       `UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = now()
-        WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_after <= now() AND ($1::text[] IS NULL OR kind = ANY($1)) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
+        WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_after <= now() AND ($1::text[] IS NULL OR kind = ANY($1))
+                     -- 임베딩을 먼저 한다. 판정 작업(LLM)이 밀려 있어도 새 지식은 바로 의미 검색에 잡혀야 한다
+                     ORDER BY (kind <> 'embed'), id FOR UPDATE SKIP LOCKED LIMIT 1)
         RETURNING id, kind, payload, attempts`,
       [kinds ?? null]
     )

@@ -138,7 +138,7 @@ test('한꺼번에 가져온 파일끼리의 모순은 가져온 뒤 다시 판�
   assert.equal((await sql(`SELECT count(*)::int n FROM audit_log WHERE action = 'rechecked'`))[0].n, 2);
 });
 
-test('LLM이 실패한 채 승인한 단위는 LLM이 돌아오면 다시 판정한다', async () => {
+test('LLM이 실패한 채 승인한 단위는 LLM이 돌아오면 다시 판정해 어긋나는 기존 단위에 재검토 요청을 붙인다', async () => {
   server = await startServer(env);
   const make = async (unit: Record<string, unknown>) => {
     const p = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'create', unit: { owner: 'people-team', domain: 'hr', ...unit }, reason: '등록', sources: src } });
@@ -153,19 +153,19 @@ test('LLM이 실패한 채 승인한 단위는 LLM이 돌아오면 다시 판정
   llmDown = true;
   const B = await make({ type: 'rule', title: '해외 출장 숙박 정산', summary: '해외 출장 숙박은 하루 25만원까지 정산한다.', body: '해외 출장 숙박비는 하루 25만원까지 정산한다.' });
   assert.ok(B.proposal.checks.warnings.some((w: string) => /다시 검사한다/.test(w)), JSON.stringify(B.proposal.checks.warnings));
-  // LLM이 멈춘 동안에는 다시 판정도 미뤄진다
-  await until(async () => (await sql(`SELECT 1 FROM jobs WHERE kind = 'recheck' AND status = 'queued' AND payload->>'unit_id' = $1 AND (payload->>'tries')::int >= 1`, [B.unit_id]))[0]);
-  assert.equal((await sql(`SELECT review_requested FROM units WHERE id = $1`, [B.unit_id]))[0].review_requested, null);
+  // LLM이 멈춘 동안에는 판정(전파 작업)이 미뤄진다
+  await until(async () => (await sql(`SELECT 1 FROM jobs WHERE kind = 'propagate' AND status = 'queued' AND payload->>'unit_id' = $1 AND (payload->>'tries')::int >= 1`, [B.unit_id]))[0]);
+  assert.equal((await sql(`SELECT review_requested FROM units WHERE id = $1`, [A.unit_id]))[0].review_requested, null);
 
   llmDown = false;
-  await sql(`UPDATE jobs SET run_after = now() WHERE kind = 'recheck' AND status = 'queued'`);
-  const req = await until(async () => (await sql(`SELECT review_requested FROM units WHERE id = $1`, [B.unit_id]))[0]?.review_requested);
-  // 앞 테스트에서 가져온 출장비 단위(하루 10만·12만원)와도 어긋나므로 요청에는 여러 단위가 함께 적힌다
-  assert.equal(req.recheck, true);
-  assert.match(req.reason, new RegExp(`${A.unit_id}와 어긋난다: 하루 한도가 (25만원과 20만원|20만원과 25만원)`));
-  const b = (await api(port, hr, `/units/${B.unit_id}`)).json.unit;
-  assert.equal(b.stale, true, '검색과 읽기에서 stale로 보인다');
-  assert.equal((await sql(`SELECT review_requested FROM units WHERE id = $1`, [A.unit_id]))[0].review_requested, null);
+  await sql(`UPDATE jobs SET run_after = now() WHERE kind = 'propagate' AND status = 'queued'`);
+  // 승인이 정상일 때와 같이, 승인된 새 내용(B)과 어긋나는 기존 단위(A)가 재검토 요청을 받는다
+  const req = await until(async () => (await sql(`SELECT review_requested FROM units WHERE id = $1`, [A.unit_id]))[0]?.review_requested);
+  assert.equal(req.by_unit, B.unit_id);
+  assert.match(req.reason, /하루 한도가 (25만원과 20만원|20만원과 25만원)/);
+  const a = (await api(port, hr, `/units/${A.unit_id}`)).json.unit;
+  assert.equal(a.stale, true, '검색과 읽기에서 stale로 보인다');
+  assert.equal((await sql(`SELECT review_requested FROM units WHERE id = $1`, [B.unit_id]))[0].review_requested, null);
 });
 
 test('LLM이 정상일 때 승인한 단위는 다시 판정하지 않는다', async () => {

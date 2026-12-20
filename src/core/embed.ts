@@ -25,6 +25,20 @@ export function toVectorLiteral(v: number[]): string {
 }
 
 /** 단위를 임베딩할 때 쓰는 텍스트 */
-export function unitEmbeddingText(u: { title: string; summary: string; body: string; tags: string[]; aliases?: string[] }): string {
-  return [u.title, (u.aliases ?? []).join(', '), u.summary, u.tags.join(', '), u.body].filter(Boolean).join('\n').slice(0, 8000);
+/** 본문 밖에 내용을 담는 유형별 필드. 절차의 단계, 결정의 근거, 사례의 결과는 본문에 없을 수 있다. */
+export const SEARCHABLE_EXTRA = ['preconditions', 'steps', 'exceptions', 'applies_to', 'alternatives', 'decided_by', 'rationale', 'outcome'] as const;
+
+/** 유형별 필드 가운데 글이 든 것만 이어 붙인다. 없으면 빈 배열 */
+export function extraText(u: Record<string, unknown>, sep = ' '): string[] {
+  const out: string[] = [];
+  for (const k of SEARCHABLE_EXTRA) {
+    const v = u[k];
+    const s = Array.isArray(v) ? v.filter(x => typeof x === 'string').join(sep) : typeof v === 'string' ? v : '';
+    if (s.trim()) out.push(s);
+  }
+  return out;
+}
+
+export function unitEmbeddingText(u: { title: string; summary: string; body: string; tags: string[]; aliases?: string[] } & Record<string, unknown>): string {
+  return [u.title, (u.aliases ?? []).join(', '), u.summary, u.tags.join(', '), u.body, ...extraText(u, ', ')].filter(Boolean).join('\n').slice(0, 8000);
 }

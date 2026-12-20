@@ -38,7 +38,7 @@ const handlers: Record<string, Handler> = {
     const u = (await db().query('SELECT id, title, summary, body, tags, extra, version, embedded_version FROM units WHERE id = $1', [unit_id])).rows[0];
     // 같은 단위를 여러 번 고치면 작업이 여럿 쌓인다. 이미 지금 버전으로 만들었으면 다시 부르지 않는다.
     if (!u || u.embedded_version === u.version) return;
-    const [v] = await embed([unitEmbeddingText({ ...u, aliases: u.extra?.aliases })]);
+    const [v] = await embed([unitEmbeddingText({ ...(u.extra ?? {}), ...u, aliases: u.extra?.aliases })]);
     await db().query('UPDATE units SET embedding = $2::vector, embedded_version = $3 WHERE id = $1 AND version = $3', [u.id, toVectorLiteral(v!), u.version]);
   },
 

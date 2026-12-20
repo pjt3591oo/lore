@@ -1,7 +1,7 @@
 // 지식 단위 읽기: 목록, 검색, 본문. MCP 도구와 REST API가 같은 함수를 부른다.
 import { db } from '../db.js';
 import { config } from '../config.js';
-import { embed, embeddingsEnabled, toVectorLiteral } from './embed.js';
+import { embed, embeddingsEnabled, extraText, toVectorLiteral } from './embed.js';
 import { effectiveReadGroups, loadDomains, readableDomains } from './access.js';
 import { cleanInput, localDate } from './util.js';
 import {
@@ -22,6 +22,8 @@ export const READ_BODY_BUDGET = 20_000;
 const RRF_K = 60;
 const MIN_VECTOR_SIM = Number(process.env.LORE_MIN_VECTOR_SIM ?? 0.5);
 const MIN_KEYWORD_COVERAGE = 0.5;
+/** 임베딩이 있을 때 벡터 검색이 찾지 못한 단위를 키워드만으로 싣는 기준. 질의의 낱말 하나만 겹치는 엉뚱한 단위가 끼지 않게 한다. */
+const KEYWORD_ONLY_COVERAGE = 0.75;
 
 const UNIT_COLUMNS = `id, type, title, summary, body, domain, tags, status, superseded_by, sources, owner,
   valid_from, valid_until, reviewed_at, review_interval_days, links, extra, version, created_by, updated_by,
@@ -202,6 +204,39 @@ export function tokenize(q: string): string[] {
   return [...new Set(q.toLowerCase().split(/[\s,.;:!?()"'`[\]{}<>]+/).filter(t => t.length > 0))].slice(0, 16);
 }
 
+/** 질문에 흔히 붙는 말. 찾는 내용이 아니므로 키워드 적중 비율을 셀 때 뺀다. */
+const QUESTION_WORDS = new Set(
+  '뭐 뭐야 뭔가 뭐지 뭔데 무엇 무엇인가 무슨 어떻게 어떤 언제 언제까지 어디 어디서 어디에 왜 누가 누구 몇 얼마 얼마나 얼마까지 해 해요 해야 해야돼 하나 하나요 돼 돼요 되나 되나요 될까 있어 있나 있나요 있어요 있을까 알려줘 알려 주세요 좀 수 것 거 건 법 때 할 하면 나와 나와요 되는 하는 이야 인가 인가요 맞아 맞나'.split(' ')
+);
+
+/** 한글 낱말 끝의 조사·어미. 긴 것부터 떼어 본다. */
+const KO_ENDINGS = [
+  '으로는', '에서는', '이라고', '이에요', '에게서', '까지는', '부터는', '하려면', '하려고', '해야', '해도', '하는', '하기', '하면', '한다', '했어',
+  '려면', '으로', '에서', '에게', '까지', '부터', '이야', '이나', '처럼', '보다', '에는', '은', '는', '이', '가', '을', '를', '에', '의', '로', '와', '과', '도', '만', '야', '요', '나', '면'
+];
+
+const HANGUL_END = /[\uac00-\ud7a3]$/;
+
+/**
+ * 키워드 검색어. 질문하는 말을 빼고, 한글 낱말은 조사·어미를 떼어 낸 꼴도 함께 찾는다("연차는" → "연차", "고장나면" → "고장").
+ * 임베딩 서버가 없을 때 검색은 키워드에만 기대므로 조사 하나로 못 찾으면 안 된다.
+ */
+export function keywordTerms(q: string): { term: string; stem: string }[] {
+  const all = tokenize(q);
+  const content = all.filter(t => !QUESTION_WORDS.has(t));
+  const words = content.length ? content : all;
+  return words.map(term => {
+    let stem = term;
+    for (let round = 0; round < 2; round++) {
+      if (!HANGUL_END.test(stem)) break;
+      const e = KO_ENDINGS.find(e => stem.endsWith(e) && stem.length - e.length >= 2);
+      if (!e) break;
+      stem = stem.slice(0, -e.length);
+    }
+    return { term, stem };
+  });
+}
+
 export async function search(p: Principal, opts: SearchOptions): Promise<SearchResult> {
   opts = cleanInput(opts);
   const query = opts.query.trim().slice(0, 1000);
@@ -226,20 +261,23 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
     filter += ` AND ${domainFilterSql('$' + params.length)}`;
   }
 
-  // 키워드: pg_bigm 2-gram 색인. 토큰 적중 비율과 제목 유사도로 순위를 매긴다.
-  // 문장 부호뿐인 질의('???', '(')는 토큰이 없다. 그때는 질의 전체를 한 토큰으로 쓴다.
-  const tokens = tokenize(query).length ? tokenize(query) : [query.toLowerCase()];
-  const kwParams = [...params, tokens, query.toLowerCase()];
-  const tp = `$${kwParams.length - 1}`;
+  // 키워드: pg_bigm 2-gram 색인. 낱말 적중 비율과 제목 유사도로 순위를 매긴다. 낱말은 그대로이거나 조사를 뗀 꼴이 들어 있으면 적중이다.
+  // 문장 부호뿐인 질의('???', '(')는 낱말이 없다. 그때는 질의 전체를 한 낱말로 쓴다.
+  const kt = keywordTerms(query);
+  const terms = kt.length ? kt : [{ term: query.toLowerCase(), stem: query.toLowerCase() }];
+  const kwParams = [...params, terms.map(t => t.term), terms.map(t => t.stem), query.toLowerCase()];
+  const tp = `$${kwParams.length - 2}`;
+  const sp = `$${kwParams.length - 1}`;
   const qp = `$${kwParams.length}`;
-  const kwRows = (
+  let kwRows = (
     await db().query<{ id: string; coverage: number; sim: number }>(
       `SELECT u.id,
-              (SELECT count(*) FROM unnest(${tp}::text[]) t WHERE u.search_text LIKE likequery(t))::float / cardinality(${tp}::text[]) AS coverage,
+              (SELECT count(*) FROM unnest(${tp}::text[], ${sp}::text[]) w(t, s) WHERE u.search_text LIKE likequery(t) OR u.search_text LIKE likequery(s))::float
+                / cardinality(${tp}::text[]) AS coverage,
               bigm_similarity(lower(u.title), ${qp}) AS sim
          FROM units u
         WHERE ${filter}
-          AND (u.search_text LIKE likequery(${qp}) OR u.search_text LIKE ANY (SELECT likequery(t) FROM unnest(${tp}::text[]) t))
+          AND (u.search_text LIKE likequery(${qp}) OR u.search_text LIKE ANY (SELECT likequery(s) FROM unnest(${sp}::text[]) s))
         ORDER BY coverage DESC, sim DESC
         LIMIT 100`,
       kwParams
@@ -267,6 +305,11 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
     } catch (e) {
       console.error('[search] embedding failed, keyword only:', (e as Error).message);
     }
+  }
+
+  if (mode === 'hybrid') {
+    const vecIds = new Set(vecRows.map(r => r.id));
+    kwRows = kwRows.filter(r => vecIds.has(r.id) || r.coverage >= KEYWORD_ONLY_COVERAGE);
   }
 
   // 순위 결합(RRF)
@@ -392,8 +435,9 @@ export async function read(p: Principal, opts: { ids: string[]; include_links?: 
   return out;
 }
 
-export function buildSearchText(u: { title: string; summary: string; body: string; tags: string[]; aliases?: string[] }): string {
-  return [u.title, (u.aliases ?? []).join(' '), u.summary, u.tags.join(' '), u.body].join('\n').toLowerCase();
+export function buildSearchText(u: { title: string; summary: string; body: string; tags: string[]; aliases?: string[] } & Record<string, unknown>): string {
+  // 절차의 단계, 결정의 근거 같은 유형별 필드도 키워드로 찾을 수 있게 넣는다(migrations/005와 같은 규칙)
+  return [u.title, (u.aliases ?? []).join(' '), u.summary, u.tags.join(' '), u.body, ...extraText(u)].join('\n').toLowerCase();
 }
 
 export const _internal = { UNIT_COLUMNS, config };

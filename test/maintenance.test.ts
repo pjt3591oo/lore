@@ -1,0 +1,85 @@
+// 작업 큐와 로그 관리: 임베딩 서버가 오래 죽어 있을 때, 오래된 로그와 끝난 작업, 요청이 많이 쌓인 연결 보고서.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { baseEnv, cli, resetDb, TEST_DB } from './helpers.js';
+
+// 임베딩 서버는 아무도 듣지 않는 포트로 둔다
+process.env.DATABASE_URL = TEST_DB;
+process.env.LORE_EMBED_URL = 'http://127.0.0.1:9';
+process.env.LORE_LLM_URL = '';
+const env = baseEnv(0, { LORE_EMBED_URL: 'none', LORE_LLM_URL: '' });
+const { db, closeDb } = await import('../src/db.js');
+const { repairJobs, runOneJob, purgeOld } = await import('../src/core/jobs.js');
+const { connectionReport } = await import('../src/core/usage.js');
+const q = async (sql: string, params: unknown[] = []) => (await db().query(sql, params)).rows;
+
+before(async () => {
+  await resetDb();
+  cli(env, 'migrate');
+  cli(env, 'domain', 'add', 'hr', '--owner', 'people-team');
+});
+after(async () => closeDb());
+
+async function unit(id: string, embedded: boolean) {
+  await q(
+    `INSERT INTO units (id, type, title, summary, body, domain, tags, status, sources, owner, reviewed_at, links, extra, version, embedded_version, created_by, updated_by, search_text)
+     VALUES ($1, 'fact', $1, '요약', '본문', 'hr', '{}', 'active', '[]', 'people-team', '2026-12-01', '[]', '{}', 1, $2, '{"kind":"human","user":"seed"}', '{"kind":"human","user":"seed"}', $1)`,
+    [id, embedded ? 1 : null]
+  );
+}
+const embedJobs = (id: string) => q(`SELECT status, attempts FROM jobs WHERE kind = 'embed' AND payload->>'unit_id' = $1`, [id]);
+
+test('임베딩 서버가 오래 죽어 있어도 단위마다 작업은 하나만 남는다', async () => {
+  await unit('ku_down', false);
+  await repairJobs();
+  assert.deepEqual(await embedJobs('ku_down'), [{ status: 'queued', attempts: 0 }]);
+  assert.equal(await runOneJob(), true);
+  assert.deepEqual(await embedJobs('ku_down'), [{ status: 'queued', attempts: 1 }], '연결이 안 되면 뒤로 미뤄 다시 한다');
+
+  // 다섯 번 끝내 실패한 뒤 한 시간이 지났다
+  await q(`UPDATE jobs SET status = 'failed', attempts = 5, updated_at = now() - interval '2 hours' WHERE payload->>'unit_id' = 'ku_down'`);
+  for (let i = 0; i < 3; i++) await repairJobs();
+  assert.deepEqual(await embedJobs('ku_down'), [{ status: 'queued', attempts: 0 }], '새 작업을 만들지 않고 같은 작업을 다시 큐에 넣는다');
+
+  // 막 실패한 작업은 한 시간 동안 그대로 둔다
+  await q(`UPDATE jobs SET status = 'failed', attempts = 5, updated_at = now() WHERE payload->>'unit_id' = 'ku_down'`);
+  await repairJobs();
+  assert.deepEqual(await embedJobs('ku_down'), [{ status: 'failed', attempts: 5 }]);
+});
+
+test('이미 지금 버전으로 임베딩한 단위의 작업은 임베딩 서버를 부르지 않고 끝난다', async () => {
+  await unit('ku_done', true);
+  await q(`INSERT INTO jobs (kind, payload) VALUES ('embed', '{"unit_id":"ku_done"}')`);
+  await q(`UPDATE jobs SET run_after = now() + interval '1 day' WHERE payload->>'unit_id' <> 'ku_done'`);
+  assert.equal(await runOneJob(), true);
+  assert.deepEqual(await embedJobs('ku_done'), [{ status: 'done', attempts: 1 }]);
+});
+
+test('끝난 작업과 보존 기간이 지난 로그를 지운다', async () => {
+  await q(`INSERT INTO jobs (kind, payload, status, updated_at) VALUES ('embed', '{"unit_id":"old"}', 'done', now() - interval '2 days'), ('embed', '{"unit_id":"new"}', 'done', now())`);
+  await q(`INSERT INTO tool_calls (at, tool) VALUES (now() - interval '500 days', 'lore_search'), (now() - interval '10 days', 'lore_search')`);
+  await q(`INSERT INTO connections (at, http_method, status) VALUES (now() - interval '10 days', 'POST', 401), (now() - interval '1 day', 'POST', 401), (now() - interval '10 days', 'POST', 200)`);
+  await purgeOld();
+  assert.deepEqual((await q(`SELECT payload->>'unit_id' u FROM jobs WHERE status = 'done' AND payload->>'unit_id' IN ('old','new')`)).map(r => r.u), ['new']);
+  assert.equal((await q(`SELECT count(*)::int n FROM tool_calls`))[0].n, 1);
+  assert.deepEqual((await q(`SELECT status FROM connections ORDER BY status`)).map(r => r.status), [200, 401], '인증 실패 기록은 7일만 둔다');
+});
+
+test('연결 보고서는 기간 안의 요청을 클라이언트별로 묶는다', async () => {
+  await q(`DELETE FROM connections`);
+  const row = `INSERT INTO connections (at, token_id, auth_kind, http_method, status, user_agent, rpc_method, protocol_version, client_info, extensions) VALUES `;
+  await q(row + `(now() - interval '2 hours', 'tok1', 'pat', 'POST', 200, 'node', 'initialize', '2025-11-25', '{"name":"agent-x","version":"1.2"}', '{io.modelcontextprotocol/skills}')`);
+  for (let i = 0; i < 3; i++) await q(row + `(now() - interval '1 hour', 'tok1', 'pat', 'POST', 200, 'node', 'tools/call', NULL, NULL, '{}')`);
+  await q(row + `(now() - interval '40 days', 'tok2', 'pat', 'POST', 200, 'old-agent', 'initialize', NULL, '{"name":"old-agent"}', '{}')`);
+  await q(row + `(now(), NULL, NULL, 'POST', 401, 'curl', NULL, NULL, NULL, '{}')`);
+  const r = await connectionReport();
+  assert.equal(r.days, 30);
+  assert.equal(r.clients.length, 1, JSON.stringify(r.clients));
+  const [c] = r.clients;
+  assert.equal(c!.client, 'agent-x 1.2');
+  assert.equal(c!.requests, 4, '이름 없는 요청도 같은 토큰의 클라이언트로 센다');
+  assert.deepEqual([...c!.methods].sort(), ['initialize', 'tools/call']);
+  assert.deepEqual(c!.extensions, ['io.modelcontextprotocol/skills']);
+  assert.deepEqual(c!.protocol_versions, ['2025-11-25']);
+  assert.equal(r.unauthorized, 1);
+});

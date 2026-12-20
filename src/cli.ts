@@ -111,7 +111,10 @@ async function importDir(dir: string, defaultOwner?: string) {
       const { id: _id, version: _v, ...fields } = unit;
       if (existing) {
         // 스킬 파일은 순서가 뜻이 없다(폴더를 읽는 순서는 운영체제마다 다르다)
-        const norm = (k: string, v: unknown) => (k === 'files' && Array.isArray(v) ? [...v].sort((a, b) => (a.path < b.path ? -1 : 1)) : v);
+        // 줄바꿈도 뜻이 없다: 파일은 LF로 읽으므로 CRLF로 저장된 내용과 견줄 때 줄바꿈을 맞춘다
+        const eol = (v: unknown): unknown =>
+          typeof v === 'string' ? v.replace(/\r\n/g, '\n') : Array.isArray(v) ? v.map(eol) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, eol(x)])) : v;
+        const norm = (k: string, v: unknown) => eol(k === 'files' && Array.isArray(v) ? [...v].sort((a, b) => (a.path < b.path ? -1 : 1)) : v);
         const same = Object.entries(fields).every(([k, v]) => v === undefined || stableJson(norm(k, v)) === stableJson(norm(k, (existing as any)[k])));
         if (same) {
           unchanged++;
@@ -424,6 +427,8 @@ async function main(argv: string[]) {
       return;
     }
     case 'reindex': {
+      // 모델을 바꿨을 때 쓰는 명령이다. 지금 버전으로 이미 만든 임베딩도 다시 만들도록 표시를 지운다.
+      await db().query('UPDATE units SET embedded_version = NULL');
       const ids = (await db().query('SELECT id FROM units')).rows;
       for (const { id } of ids) await enqueue(null, 'embed', { unit_id: id });
       console.log(`임베딩 작업 ${ids.length}개 등록, 실행 ${await drainJobs()}개`);

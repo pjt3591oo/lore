@@ -151,11 +151,13 @@ describe('작업 큐 복구', () => {
 
     // 작업자가 죽은 상황: 작업은 running, 단위는 임베딩이 없다. 링크 검사도 running에 멈췄다.
     await sql(`UPDATE units SET embedding = NULL, embedded_version = NULL WHERE id = $1`, [id]);
-    await sql(`UPDATE jobs SET status = 'failed' WHERE kind = 'embed' AND payload->>'unit_id' = $1`, [id]);
+    // 임베딩 작업은 두 시간 전에 끝내 실패했다. 실패한 작업은 한 시간이 지나면 같은 작업을 다시 큐에 넣는다.
+    await sql(`UPDATE jobs SET status = 'failed', updated_at = now() - interval '2 hours' WHERE kind = 'embed' AND payload->>'unit_id' = $1`, [id]);
     await sql(`INSERT INTO jobs (kind, payload, status, attempts, updated_at) VALUES ('noop_probe', '{}', 'running', 1, now() - interval '2 hours')`);
     await sql(`INSERT INTO jobs (kind, payload, status, attempts, updated_at) VALUES ('noop_probe', '{}', 'running', 1, now())`);
     cli(env, 'jobs');
     assert.equal((await sql('SELECT embedded_version FROM units WHERE id = $1', [id]))[0].embedded_version, 1, '빠진 임베딩을 다시 만든다');
+    assert.equal((await sql(`SELECT count(*)::int n FROM jobs WHERE kind = 'embed' AND payload->>'unit_id' = $1`, [id]))[0].n, 1, '새 작업을 만들지 않고 실패한 작업을 다시 쓴다');
     const probes = await sql(`SELECT status, last_error FROM jobs WHERE kind = 'noop_probe' ORDER BY id`);
     assert.notEqual(probes[0].status, 'running', '오래 멈춘 작업은 되돌린다');
     assert.equal(probes[1].status, 'running', '방금 시작한 작업은 건드리지 않는다');

@@ -2,6 +2,7 @@
 import { db } from '../db.js';
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
 import { enqueue } from './audit.js';
+import { config } from '../config.js';
 import { lookup } from 'node:dns/promises';
 import { BlockList } from 'node:net';
 
@@ -34,8 +35,9 @@ const STALE_RUNNING_MINUTES = 30;
 const handlers: Record<string, Handler> = {
   async embed({ unit_id }: { unit_id: string }) {
     if (!embeddingsEnabled()) return;
-    const u = (await db().query('SELECT id, title, summary, body, tags, extra, version FROM units WHERE id = $1', [unit_id])).rows[0];
-    if (!u) return;
+    const u = (await db().query('SELECT id, title, summary, body, tags, extra, version, embedded_version FROM units WHERE id = $1', [unit_id])).rows[0];
+    // 같은 단위를 여러 번 고치면 작업이 여럿 쌓인다. 이미 지금 버전으로 만들었으면 다시 부르지 않는다.
+    if (!u || u.embedded_version === u.version) return;
     const [v] = await embed([unitEmbeddingText({ ...u, aliases: u.extra?.aliases })]);
     await db().query('UPDATE units SET embedding = $2::vector, embedded_version = $3 WHERE id = $1 AND version = $3', [u.id, toVectorLiteral(v!), u.version]);
   },
@@ -61,6 +63,10 @@ const handlers: Record<string, Handler> = {
         [url, ok, status]
       );
     }
+    // 더는 어느 현행 단위도 쓰지 않는 주소의 검사 결과는 지운다
+    await db().query(
+      `DELETE FROM source_checks sc WHERE NOT EXISTS (SELECT 1 FROM units, jsonb_array_elements(sources) s WHERE status = 'active' AND s->>'url' = sc.url)`
+    );
     await enqueue(null, 'check_sources', {}, 24 * 3600_000);
   }
 };
@@ -101,13 +107,35 @@ export async function repairJobs(): Promise<void> {
     [String(STALE_RUNNING_MINUTES)]
   );
   if (embeddingsEnabled()) {
+    // 끝내 실패한 임베딩은 한 시간 뒤 같은 작업을 다시 큐에 넣는다. 새 작업을 만들면 임베딩 서버가 오래 죽어 있을 때
+    // 단위마다 실패한 작업이 계속 쌓인다.
+    await db().query(
+      `UPDATE jobs j SET status = 'queued', attempts = 0, run_after = now(), updated_at = now()
+        FROM units u
+        WHERE j.kind = 'embed' AND j.status = 'failed' AND j.updated_at < now() - interval '1 hour'
+          AND u.id = j.payload->>'unit_id' AND u.embedded_version IS DISTINCT FROM u.version`
+    );
     await db().query(
       `INSERT INTO jobs (kind, payload)
        SELECT 'embed', jsonb_build_object('unit_id', u.id) FROM units u
         WHERE u.embedded_version IS DISTINCT FROM u.version
-          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'embed' AND j.status IN ('queued','running') AND j.payload->>'unit_id' = u.id)`
+          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'embed' AND j.status IN ('queued','running','failed') AND j.payload->>'unit_id' = u.id)`
     );
   }
+  await purgeOld();
+}
+
+/** 끝난 작업과 오래된 로그를 지운다. 한 번에 지우는 양을 나눠 테이블을 오래 잡지 않는다. */
+export async function purgeOld(): Promise<void> {
+  const batch = async (sql: string, params: unknown[] = []) => {
+    for (let i = 0; i < 100; i++) if (((await db().query(sql, params)).rowCount ?? 0) < 10_000) break;
+  };
+  await batch(`DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status = 'done' AND updated_at < now() - interval '1 day' LIMIT 10000)`);
+  await batch(`DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status = 'failed' AND updated_at < now() - interval '30 days' LIMIT 10000)`);
+  const days = String(config.logRetentionDays);
+  await batch(`DELETE FROM tool_calls WHERE id IN (SELECT id FROM tool_calls WHERE at < now() - ($1 || ' days')::interval LIMIT 10000)`, [days]);
+  await batch(`DELETE FROM connections WHERE id IN (SELECT id FROM connections WHERE at < now() - ($1 || ' days')::interval LIMIT 10000)`, [days]);
+  await batch(`DELETE FROM connections WHERE id IN (SELECT id FROM connections WHERE status = 401 AND at < now() - interval '7 days' LIMIT 10000)`);
 }
 
 async function ensureSourceCheck(): Promise<void> {

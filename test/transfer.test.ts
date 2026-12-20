@@ -76,6 +76,18 @@ test('폐기된 스킬은 내보내고 다시 가져와도 폐기된 채로 남�
   assert.equal(after.find(u => u.id === sk.id).status, 'deprecated');
 });
 
+test('CRLF로 저장된 스킬 파일과 본문은 내보내고 같은 DB로 다시 가져와도 새 버전을 만들지 않는다', async () => {
+  const [sk] = await sql(`SELECT id, extra FROM units WHERE type = 'skill'`);
+  const files = [...sk.extra.files, { path: 'ref/windows.md', content: '윈도에서 쓴 참고\r\n둘째 줄\r\n' }];
+  await sql(`UPDATE units SET extra = jsonb_set(extra, '{files}', $2::jsonb), body = body || E'\r\n윈도 줄' WHERE id = $1`, [sk.id, JSON.stringify(files)]);
+  const [{ n }] = await sql(`SELECT count(*)::int n FROM units`);
+  const before = await sql(`SELECT id, version FROM units ORDER BY id`);
+  const ex = tmp('lore-crlf-');
+  run('export', ex);
+  assert.match(run('import', ex), new RegExp(`신규 0, 수정 0, 변경 없음 ${n}, 문제 0`));
+  assert.deepEqual(await sql(`SELECT id, version FROM units ORDER BY id`), before);
+});
+
 test('BOM, CRLF, 숫자로 읽히는 제목, domain 없는 파일을 가져오고 깨진 파일만 건너뛴다', async () => {
   const d = tmp('lore-fmt-');
   mkdirSync(join(d, 'hr', 'leave'), { recursive: true });

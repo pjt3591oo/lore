@@ -88,33 +88,50 @@ export async function usageSummary(p: Principal, days = 30) {
   return { days, by_tool: byTool, by_client: byClient, zero_result_queries: zero, top_units: topUnits, stale_units: stale, stale_total: staleTotal, recent_calls: recent, skill_usage: skillUse };
 }
 
-export async function connectionReport() {
-  const rows = (await db().query(`SELECT * FROM connections WHERE status <> 401 ORDER BY at`)).rows;
+/** 연결 보고서가 보는 기간(일) */
+export const CONNECTION_REPORT_DAYS = 30;
+
+export async function connectionReport(days = CONNECTION_REPORT_DAYS) {
+  // 요청마다 한 줄씩 쌓이므로 행을 다 읽지 않고 DB에서 묶어 온다
+  const rows = (
+    await db().query(
+      `SELECT coalesce(c.token_id, c.user_name, '') token_key, c.client_info->>'name' cname, c.client_info->>'version' cver, c.user_agent,
+              count(DISTINCT c.id)::int requests,
+              array_remove(array_agg(DISTINCT c.protocol_version), NULL) || array_remove(array_agg(DISTINCT c.header_protocol_version), NULL) versions,
+              array_remove(array_agg(DISTINCT c.rpc_method), NULL) methods,
+              array_remove(array_agg(DISTINCT x.ext), NULL) extensions,
+              array_remove(array_agg(DISTINCT c.auth_kind), NULL) auth,
+              max(c.at) last
+         FROM connections c LEFT JOIN LATERAL unnest(c.extensions) x(ext) ON true
+        WHERE c.status <> 401 AND c.at > now() - ($1 || ' days')::interval
+        GROUP BY 1, 2, 3, 4 ORDER BY max(c.at)`,
+      [String(days)]
+    )
+  ).rows;
+  // 클라이언트 이름은 initialize 요청에만 온다. 이름 없는 요청은 같은 토큰이 마지막으로 밝힌 클라이언트로 센다.
   const lastByToken = new Map<string, string>();
-  const groups = new Map<string, { requests: number; versions: Set<string>; methods: Set<string>; extensions: Set<string>; discover: boolean; auth: Set<string>; last: string }>();
+  for (const e of rows) if (e.cname && e.token_key) lastByToken.set(e.token_key, `${e.cname} ${e.cver ?? ''}`.trim());
+  const groups = new Map<string, { requests: number; versions: Set<string>; methods: Set<string>; extensions: Set<string>; auth: Set<string>; last: string }>();
   for (const e of rows) {
-    const ci = e.client_info as { name?: string; version?: string } | null;
-    const tokenKey = e.token_id ?? e.user_name ?? '';
-    let key = ci?.name ? `${ci.name} ${ci.version ?? ''}`.trim() : undefined;
-    if (key && tokenKey) lastByToken.set(tokenKey, key);
-    key ??= (tokenKey && lastByToken.get(tokenKey)) || `UA: ${e.user_agent ?? '?'}`;
-    const g = groups.get(key!) ?? { requests: 0, versions: new Set(), methods: new Set(), extensions: new Set(), discover: false, auth: new Set(), last: '' };
-    g.requests++;
-    for (const v of [e.protocol_version, e.header_protocol_version]) if (v) g.versions.add(v);
-    if (e.rpc_method) g.methods.add(e.rpc_method);
-    (e.extensions as string[]).forEach(x => g.extensions.add(x));
-    if (e.rpc_method === 'server/discover') g.discover = true;
-    if (e.auth_kind) g.auth.add(e.auth_kind);
-    g.last = new Date(e.at).toISOString();
-    groups.set(key!, g);
+    const key = e.cname ? `${e.cname} ${e.cver ?? ''}`.trim() : (e.token_key && lastByToken.get(e.token_key)) || `UA: ${e.user_agent ?? '?'}`;
+    const g = groups.get(key) ?? { requests: 0, versions: new Set(), methods: new Set(), extensions: new Set(), auth: new Set(), last: '' };
+    g.requests += e.requests;
+    (e.versions as string[]).forEach(v => g.versions.add(v));
+    (e.methods as string[]).forEach(v => g.methods.add(v));
+    (e.extensions as string[]).forEach(v => g.extensions.add(v));
+    (e.auth as string[]).forEach(v => g.auth.add(v));
+    const last = new Date(e.last).toISOString();
+    if (last > g.last) g.last = last;
+    groups.set(key, g);
   }
-  const unauthorized = Number((await db().query(`SELECT count(*) FROM connections WHERE status = 401`)).rows[0].count);
+  const unauthorized = Number((await db().query(`SELECT count(*) FROM connections WHERE status = 401 AND at > now() - ($1 || ' days')::interval`, [String(days)])).rows[0].count);
   return {
+    days,
     clients: [...groups].map(([client, g]) => ({
       client,
       requests: g.requests,
       protocol_versions: [...g.versions],
-      server_discover: g.discover,
+      server_discover: g.methods.has('server/discover'),
       extensions: [...g.extensions],
       auth: [...g.auth],
       methods: [...g.methods],

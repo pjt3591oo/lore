@@ -34,6 +34,8 @@ export const config = {
   autoApproveAfterDays: Number(env.LORE_AUTO_APPROVE_AFTER_DAYS ?? 28),
   /** 한 사용자가 검토 대기로 쌓아 둘 수 있는 제안 수. 에이전트가 반복 제안으로 검토 큐를 채우는 것을 막는다. */
   maxPendingPerUser: Number(env.LORE_MAX_PENDING_PER_USER ?? 50),
+  /** 사용 로그(tool_calls)와 연결 로그(connections)를 남기는 날 수. 사용 화면은 최대 365일을 본다. 인증 실패 기록은 7일만 둔다. */
+  logRetentionDays: Number(env.LORE_LOG_RETENTION_DAYS ?? 400),
 
   adminGroup: env.LORE_ADMIN_GROUP ?? 'lore-admins',
   securityGroup: env.LORE_SECURITY_GROUP ?? 'security-reviewers',

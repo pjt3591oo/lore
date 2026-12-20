@@ -118,6 +118,7 @@ docker compose --profile app up -d --build
 | `LORE_TZ` | `Asia/Seoul` | 유효 기간, 재검토일, 오늘 날짜를 셀 시간대 |
 | `LORE_MAX_BODY_MB` | `24` | `/mcp`, `/api` 요청 본문 크기 제한. 넘으면 413 |
 | `LORE_MAX_PENDING_PER_USER` | `50` | 한 사용자가 검토 대기로 쌓을 수 있는 제안 수. 넘으면 `rate_limited` |
+| `LORE_LOG_RETENTION_DAYS` | `400` | 사용·연결 로그를 남기는 날 수. 인증 실패 기록은 7일 |
 | `LORE_DB_POOL` | `10` | DB 연결 풀 크기 |
 | `LORE_MIN_VECTOR_SIM` | `0.5` | 벡터 검색 결과로 인정할 최소 코사인 유사도 |
 | `LORE_OAUTH_ISSUER` | (없음) | 인가 서버 issuer. 비우면 개인 액세스 토큰만 받는다 |

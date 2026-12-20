@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { ChildProcess } from 'node:child_process';
-import { api, baseEnv, call, cli, issue, mcpClient, resetDb, startServer } from './helpers.js';
+import { api, baseEnv, call, cli, issue, judgePrompt, mcpClient, resetDb, startServer } from './helpers.js';
 
 const port = 19640 + Math.floor(Math.random() * 30);
 let server: ChildProcess, llm: Server, hr: string, it: string;
@@ -17,11 +17,10 @@ function fakeLlm(): Server {
     req.on('data', d => (body += d));
     req.on('end', () => {
       const user: string = JSON.parse(body).messages[1].content;
-      const [head, ...blocks] = user.split('# 기존 단위 id: ');
+      const { candidate: head, units } = judgePrompt(user);
       const cap = (t: string) => /최대 (2[56])일/.exec(t)?.[1];
-      const judgments = blocks.map(b => {
-        const id = b.split('\n')[0]!.trim();
-        const a = cap(head!), o = cap(b);
+      const judgments = units.map(({ id, text: b }) => {
+        const a = cap(head), o = cap(b);
         return a && o && a !== o ? { id, relation: 'contradicts', reason: `연차 상한이 ${a}일과 ${o}일로 다르다.` } : { id, relation: 'related', reason: '다루는 대상이 다르다.' };
       });
       res.writeHead(200, { 'content-type': 'application/json' });

@@ -58,15 +58,40 @@ export interface ProposalRow {
 }
 
 const SENSITIVE_PATTERNS: [string, RegExp][] = [
-  ['주민등록번호', /\b\d{6}-[1-4]\d{6}\b/],
+  // 외국인등록번호도 같은 꼴이다(뒷자리 첫 숫자 5~8)
+  ['주민등록번호', /\b\d{6}-[1-8]\d{6}\b/],
   ['카드번호', /\b(?:\d{4}[- ]){3}\d{4}\b/],
   ['휴대전화번호', /\b01[016789]-?\d{3,4}-?\d{4}\b/],
-  ['AWS 액세스 키', /\bAKIA[0-9A-Z]{16}\b/],
+  ['AWS 액세스 키', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/],
   ['개인 키', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
-  ['비밀번호', /(?:password|passwd|비밀번호)\s*[:=]\s*\S+/i],
-  ['API 키', /\b(?:api[_-]?key|secret|token)\s*[:=]\s*['"]?[A-Za-z0-9_\-]{16,}/i],
+  ['비밀번호', /(?:password|passwd|pwd|비밀번호)\s*[:=]\s*\S+/i],
+  ['API 키', /\b(?:api[_-]?key|secret|token|access[_-]?key)\s*[:=]\s*['"]?[A-Za-z0-9_\-]{16,}/i],
+  ['GitHub 토큰', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})/],
+  ['Slack 토큰', /\bxox[abprs]-[A-Za-z0-9-]{10,}/],
+  ['Google API 키', /\bAIza[0-9A-Za-z_-]{35}\b/],
+  ['AI API 키', /\bsk-(?:ant-|proj-|live_)?[A-Za-z0-9_-]{32,}/],
+  ['JWT', /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/],
+  // https://user:pass@host 처럼 주소에 든 자격 증명(출처 주소에도 들어갈 수 있다)
+  ['주소 속 자격 증명', /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i],
   ['Lore 토큰', /\blore_pat_[A-Za-z0-9_-]{20,}/]
 ];
+
+/** 구분자 없이 붙여 쓴 카드번호. 숫자 열 아무거나 잡지 않도록 Luhn 검사를 통과한 것만 본다. */
+function bareCardNumber(text: string): RegExpExecArray | null {
+  const re = /\b[3-6]\d{14,15}\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    let sum = 0;
+    const d = m[0];
+    for (let i = 0; i < d.length; i++) {
+      let n = Number(d[d.length - 1 - i]);
+      if (i % 2 === 1) n = n * 2 > 9 ? n * 2 - 9 : n * 2;
+      sum += n;
+    }
+    if (sum % 10 === 0) return m;
+  }
+  return null;
+}
 
 const AUTO_REVIEWER = 'lore-auto';
 
@@ -79,12 +104,15 @@ function allStrings(v: unknown): string[] {
 
 export function findSensitive(text: string): Checks['sensitive'] {
   const out: Checks['sensitive'] = [];
+  // 검사 결과는 제안에 저장되고 검토자에게 보인다. 찾은 값은 앞 네 글자만 남기고 가린다.
+  const excerpt = (m: RegExpExecArray) => text.slice(Math.max(0, m.index - 10), m.index) + m[0].slice(0, 4) + '…';
   for (const [name, re] of SENSITIVE_PATTERNS) {
     const m = re.exec(text);
-    if (m) {
-      const s = Math.max(0, m.index - 10);
-      out.push({ pattern: name, excerpt: text.slice(s, m.index + Math.min(m[0].length, 12)) + '…' });
-    }
+    if (m) out.push({ pattern: name, excerpt: excerpt(m) });
+  }
+  if (!out.some(o => o.pattern === '카드번호')) {
+    const m = bareCardNumber(text);
+    if (m) out.push({ pattern: '카드번호', excerpt: excerpt(m) });
   }
   return out;
 }

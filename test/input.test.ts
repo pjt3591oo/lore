@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import type { ChildProcess } from 'node:child_process';
 import { api, baseEnv, cli, issue, resetDb, startServer } from './helpers.js';
 import { checkableUrl } from '../src/core/jobs.js';
+import { findSensitive } from '../src/core/proposals.js';
 
 const port = 19600 + Math.floor(Math.random() * 40);
 const env = baseEnv(port, { LORE_LAUNCH_DATE: '2020-01-01' });
@@ -142,5 +143,41 @@ describe('스킬 파일 경로와 프롬프트 인자', () => {
 
   test('프롬프트 인자 이름이 겹치면 거절한다', async () => {
     await rejected('인자 중복', propose({ type: 'prompt', prompt_name: 'dup-args', title: '인자 중복', template: '{{a}}', arguments: [{ name: 'a' }, { name: 'a' }] }), /같은 이름이 두 번/);
+  });
+});
+
+describe('민감정보 검사', () => {
+  const names = (t: string) => findSensitive(t).map(s => s.pattern);
+  test('흔한 비밀 값과 개인정보를 찾는다', () => {
+    const cases: [string, string][] = [
+      ['GitHub 토큰', '배포 토큰은 ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8 이다'],
+      ['Slack 토큰', '봇 토큰 xoxb-1234567890-abcdefghij'],
+      ['Google API 키', '지도 키 AIza' + 'SyA1234567890abcdefghijklmnopqrstuv'],
+      ['AI API 키', '키는 sk-ant-' + 'api03-abcdefghijklmnopqrstuvwxyz0123456789'],
+      ['JWT', 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'],
+      ['주소 속 자격 증명', '접속: postgres://admin:s3cretpw@db.internal:5432/app'],
+      ['주민등록번호', '외국인등록번호 900101-5123456'],
+      ['카드번호', '법인카드 4111111111111111로 결제한다'],
+      ['AWS 액세스 키', '임시 키 ASIAIOSFODNN7EXAMPLE']
+    ];
+    for (const [want, text] of cases) assert.ok(names(text).includes(want), `${want}: ${JSON.stringify(findSensitive(text))}`);
+  });
+
+  test('규정 문장, 주문번호 같은 숫자, 일반 주소는 민감정보로 보지 않는다', () => {
+    for (const t of [
+      '비밀번호는 12자 이상이고 90일마다 바꾼다.',
+      '주문번호 1234567890123456으로 조회한다.',
+      'https://example.com/handbook 을 본다. 담당자 메일은 people@example.com 이다.',
+      'API 키는 금고에 두고 코드에 적지 않는다.',
+      'sk-로 시작하는 키는 비밀이다.'
+    ])
+      assert.deepEqual(names(t), [], t);
+  });
+
+  test('검사 결과에는 찾은 값의 앞 네 글자만 남긴다', () => {
+    const [hit] = findSensitive('설정 password=hunter2hunter2 끝');
+    assert.equal(hit!.pattern, '비밀번호');
+    assert.equal(hit!.excerpt.includes('hunter2'), false, hit!.excerpt);
+    assert.match(hit!.excerpt, /pass…$/);
   });
 });

@@ -104,3 +104,10 @@ export async function api(port: number, token: string, path: string, init: { met
   }
   return { status: res.status, json };
 }
+
+/** 판정 요청의 user 메시지를 새 내용과 기존 단위(태그의 id와 글)로 나눈다. 가짜 LLM이 쓴다. */
+export function judgePrompt(user: string): { candidate: string; units: { id: string; text: string }[] } {
+  const candidate = /<new-([0-9a-f]+)>\n([\s\S]*?)\n<\/new-\1>/.exec(user)?.[2] ?? '';
+  const units = [...user.matchAll(/<unit-([0-9a-f]+) id="([^"]+)">\n([\s\S]*?)\n<\/unit-\1>/g)].map(m => ({ id: m[2]!, text: m[3]! }));
+  return { candidate, units };
+}

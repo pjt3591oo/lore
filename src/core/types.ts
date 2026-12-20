@@ -83,6 +83,15 @@ export interface Unit extends UnitExtra {
   created_at: string;
   updated_at: string;
   stale: boolean;
+  /** 다른 단위의 개정과 모순된다고 판정돼 소유자의 재검토를 기다린다. 이 단위가 다시 반영되면 사라진다. */
+  review_requested?: ReviewRequest;
+}
+
+export interface ReviewRequest {
+  by_unit: string;
+  proposal_id: string;
+  reason: string;
+  at: string;
 }
 
 export interface SearchHit {
@@ -95,6 +104,7 @@ export interface SearchHit {
   /** superseded 단위(include_inactive 검색)에서 대체 단위 */
   superseded_by?: string;
   stale: boolean;
+  review_requested?: ReviewRequest;
   score: number;
   version: number;
   updated_at: string;

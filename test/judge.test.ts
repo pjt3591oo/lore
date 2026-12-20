@@ -167,3 +167,11 @@ describe('LLM 모순 판정', () => {
     assert.ok(p.data.checks.conflicts.length + p.data.checks.duplicates.length > 0, JSON.stringify(p.data.checks));
   });
 });
+
+test('판정 이유에서 비교한 글에 없는 한자와 영어 낱말을 걷어 낸다', async () => {
+  const { cleanReason } = await import('../src/core/judge.js');
+  const src = '연차는 최대 25일이다. VPN 접속은 사내망에서만 된다. 담당은 인사팀(人事)이다.';
+  assert.equal(cleanReason('새 내용은 최대 26일이라又说하고 기존 단위는 25일이라 saying 양립할 수 없다.', src), '새 내용은 최대 26일이라 하고 기존 단위는 25일이라 양립할 수 없다.');
+  assert.equal(cleanReason('VPN 접속 조건이 다르다. 담당 人事는 같다.', src), 'VPN 접속 조건이 다르다. 담당 人事는 같다.');
+  assert.equal(cleanReason('API 한도가 다르다.', src), 'API 한도가 다르다.');
+});

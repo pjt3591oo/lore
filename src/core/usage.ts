@@ -62,7 +62,7 @@ export async function usageSummary(p: Principal, days = 30) {
     q(`SELECT u.id, u.title, u.domain, count(*)::int reads FROM tool_calls t, unnest(t.unit_ids) uid JOIN units u ON u.id = uid
          WHERE t.tool = 'lore_read' AND t.at > now() - ($1 || ' days')::interval AND u.domain = ANY($2)
          GROUP BY u.id, u.title, u.domain ORDER BY reads DESC LIMIT 20`, [String(days), readable]),
-    q(`SELECT id, type, title, domain, owner, status, reviewed_at, review_interval_days, valid_until FROM units WHERE status = 'active' AND domain = ANY($1)`, [readable]),
+    q(`SELECT id, type, title, domain, owner, status, reviewed_at, review_interval_days, valid_until, review_requested FROM units WHERE status = 'active' AND domain = ANY($1)`, [readable]),
     q(`SELECT at, user_name, client, tool, args, result_count, error_code, duration_ms FROM tool_calls WHERE ($1::text IS NULL OR user_name = $1) ORDER BY at DESC LIMIT 100`, [who]),
     q(`SELECT coalesce(args->>'name','') AS name, tool, coalesce(client,'(unknown)') client, count(*)::int n
          FROM tool_calls WHERE tool IN ('lore_skill_get','lore_prompt_get','skills/get','prompts/get') AND at > now() - ($1 || ' days')::interval

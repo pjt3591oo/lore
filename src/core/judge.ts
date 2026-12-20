@@ -102,6 +102,20 @@ function render(u: JudgeUnit, body: string): string {
 const itemSchema = z.object({ id: z.string(), relation: z.enum(RELATIONS), reason: z.string().catch('') });
 const answerSchema = z.object({ judgments: z.array(z.unknown()) });
 
+/**
+ * 판정 이유에서 비교한 글에 없는 한자와 영어 소문자 낱말을 걷어 낸다.
+ * 작은 모델은 한국어 문장에 "又说", "saying" 같은 낱말을 섞는다. VPN, API처럼 글에 나온 낱말과 대문자 약어는 남긴다.
+ */
+export function cleanReason(reason: string, source: string): string {
+  const src = source.toLowerCase();
+  return reason
+    .replace(/\p{Script=Han}+/gu, m => (source.includes(m) ? m : ' '))
+    .replace(/(?<![A-Za-z])[a-z]{2,}(?![A-Za-z])/g, m => (src.includes(m) ? m : ' '))
+    .replace(/\s+([,.)])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 /** 모델 출력에서 JSON 객체를 꺼낸다(코드 블록이나 앞뒤 설명이 붙어도 읽는다). */
 export function parseJudgments(text: string, ids: string[]): Judgment[] {
   const start = text.indexOf('{');
@@ -130,7 +144,8 @@ export async function judgeRelations(candidate: JudgeUnit, existing: (JudgeUnit 
   const perUnit = Math.max(EXISTING_BODY_MIN, Math.floor(EXISTING_BODY_BUDGET / units.length));
   const user = [
     `# 새 내용\n${render(candidate, excerpt(candidate.body, units.map(u => `${u.title}\n${u.summary}`).join('\n'), CANDIDATE_BODY_LIMIT))}`,
-    ...units.map(u => `# 기존 단위 id: ${u.id}\n${render(u, excerpt(u.body, about, perUnit))}`)
+    ...units.map(u => `# 기존 단위 id: ${u.id}\n${render(u, excerpt(u.body, about, perUnit))}`),
+    '# 출력\n기존 단위마다 판정을 JSON으로 낸다. reason은 한국어로만 쓴다.'
   ].join('\n\n');
   try {
     const res = await fetch(`${config.llmUrl}/v1/chat/completions`, {
@@ -150,7 +165,7 @@ export async function judgeRelations(candidate: JudgeUnit, existing: (JudgeUnit 
     });
     if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
     const json = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-    return parseJudgments(json.choices?.[0]?.message?.content ?? '', units.map(u => u.id));
+    return parseJudgments(json.choices?.[0]?.message?.content ?? '', units.map(u => u.id)).map(j => ({ ...j, reason: cleanReason(j.reason, user) }));
   } catch (e) {
     console.error('[judge] failed, using similarity only:', (e as Error).message);
     return undefined;

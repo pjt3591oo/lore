@@ -42,8 +42,10 @@ export function validity(u: { valid_from?: string | null; valid_until?: string |
   };
 }
 
-export function isStale(u: { type: UnitType; status: string; reviewed_at: string; review_interval_days: number | null; valid_until?: string | null }, today = new Date()): boolean {
+export function isStale(u: { type: UnitType; status: string; reviewed_at: string; review_interval_days: number | null; valid_until?: string | null; review_requested?: unknown }, today = new Date()): boolean {
   if (u.status !== 'active') return false;
+  // 다른 단위의 개정과 어긋난다고 판정돼 재검토를 기다리는 단위
+  if (u.review_requested) return true;
   // 유효 기간이 끝났는데 현행으로 남은 단위
   if (u.valid_until && u.valid_until < localDate(today)) return true;
   const days = reviewInterval(u.type, u.review_interval_days);
@@ -77,7 +79,8 @@ export function rowToUnit(r: Record<string, any>, readGroups: string[]): Unit {
     updated_by: r.updated_by,
     created_at: new Date(r.created_at).toISOString(),
     updated_at: new Date(r.updated_at).toISOString(),
-    stale: false
+    stale: false,
+    ...(r.review_requested ? { review_requested: r.review_requested } : {})
   };
   for (const k of EXTRA_FIELDS[u.type]) if (extra[k] !== undefined) (u as any)[k] = extra[k];
   u.stale = isStale(u);
@@ -158,7 +161,7 @@ export async function catalog(p: Principal, opts: { domain?: string; type?: Unit
     params.push(pageSize + 1, offset);
     const rows = (
       await db().query(
-        `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, valid_until, extra
+        `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, valid_until, review_requested, extra
            FROM units u WHERE ${where} ORDER BY title, id LIMIT $${params.length - 1} OFFSET $${params.length}`,
         params
       )
@@ -275,7 +278,7 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
   const rows = page.length
     ? (
         await db().query(
-          `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, valid_from, valid_until, superseded_by, version, updated_at FROM units WHERE id = ANY($1)`,
+          `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, valid_from, valid_until, review_requested, superseded_by, version, updated_at FROM units WHERE id = ANY($1)`,
           [page.map(([id]) => id)]
         )
       ).rows
@@ -293,6 +296,7 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
       status: r.status,
       ...(r.superseded_by ? { superseded_by: r.superseded_by } : {}),
       stale: isStale(r),
+      ...(r.review_requested && r.status === 'active' ? { review_requested: r.review_requested } : {}),
       // 유효 기간이 있는 단위는 기간과 지금 시행 중인지를 싣는다(개정 전·후 규정이 둘 다 현행으로 나올 때 고르는 근거)
       ...validity(r),
       score: Math.round((s / maxScore) * 1000) / 1000,
@@ -321,7 +325,7 @@ export async function getUnit(p: Principal, id: string, version?: number): Promi
   const domains = await loadDomains();
   const eff = effectiveReadGroups(domains);
   const readable = await readableDomains(p);
-  const row = (await db().query(`SELECT ${UNIT_COLUMNS} FROM units WHERE id = $1`, [id])).rows[0];
+  const row = (await db().query(`SELECT ${UNIT_COLUMNS}, review_requested FROM units WHERE id = $1`, [id])).rows[0];
   if (!row || !readable.includes(row.domain)) return undefined;
   if (row.status === 'draft' && row.created_by?.user !== p.user) return undefined;
   if (version && version !== row.version) {

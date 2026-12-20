@@ -120,7 +120,8 @@ export function restApi(): Hono<Env> {
     const held = r.status === 'pending' ? holdReasons(r.checks) : [];
     if (r.status === 'pending' && ownsDomain(p, domains, cur.domain) && ownsDomain(p, domains, body.unit.domain ?? cur.domain)) {
       if (held.length === 0) {
-        const d = await decide(p, r.proposal_id, { decision: 'approve', note: '뷰 페이지에서 소유자가 직접 수정' });
+        // 걸린 점이 없으면 남은 후보는 LLM 판정이 없는 유사도 후보뿐이다. 소유자가 직접 고친 것이니 확인한 것으로 본다.
+        const d = await decide(p, r.proposal_id, { decision: 'approve', note: '뷰 페이지에서 소유자가 직접 수정', acknowledge_conflicts: true });
         return c.json({ ...r, status: d.status, result_version: d.result_version });
       }
     }

@@ -1,6 +1,6 @@
 // 단위 상세: 본문, 메타데이터, 출처, 관계, 버전 간 차이, 이 단위를 읽은 호출 이력
 import { useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import { Badge, Box, Button, Card, Code, DataList, Flex, Grid, Heading, IconButton, Link, Separator, Table, Tabs, Text, TextArea, TextField, Tooltip } from '@radix-ui/themes';
 import { CopyIcon, ExternalLinkIcon, FileIcon } from '@radix-ui/react-icons';
 import { api } from '../api';
@@ -22,6 +22,7 @@ export function UnitDetail() {
   const { id } = useParams();
   const [tab, setTab] = useState<'body' | 'history' | 'reads' | 'edit'>('body');
   const unit = useLoad(() => api(`/units/${id}`), [id]);
+  const nav = useNavigate();
   const history = useLoad(() => (tab === 'history' ? api(`/units/${id}/history`) : Promise.resolve(null)), [id, tab]);
   const [copied, setCopied] = useState(false);
 
@@ -45,6 +46,38 @@ export function UnitDetail() {
             <Text as="p" size="4" color="gray" mt="2" style={{ maxWidth: 760 }}>
               {u.summary}
             </Text>
+            {u.review_requested && (
+              <Notice color="amber">
+                다른 단위의 개정과 어긋난다고 판정돼 재검토를 기다린다. <RLink to={`/units/${u.review_requested.by_unit}`}>개정된 단위 보기</RLink>
+                {u.review_requested.reason && (
+                  <>
+                    <br />
+                    {u.review_requested.reason}
+                  </>
+                )}
+                <br />
+                내용을 고치거나, 지금 내용이 맞으면 아래 버튼으로 확인을 남긴다. 어느 쪽이든 다시 반영되면 요청이 사라진다.
+                {r.can_edit && (
+                  <Flex justify="end" mt="2">
+                    <Button
+                      size="1"
+                      variant="soft"
+                      onClick={async () => {
+                        try {
+                          const res = await api(`/units/${u.id}/edit`, { method: 'POST', body: { unit: {}, reason: '재검토: 지금 내용이 맞다', base_version: u.version } });
+                          if (res.status === 'pending') nav(`/review/${res.proposal_id}`);
+                          else unit.reload();
+                        } catch (x) {
+                          alert((x as Error).message);
+                        }
+                      }}
+                    >
+                      지금 내용이 맞다
+                    </Button>
+                  </Flex>
+                )}
+              </Notice>
+            )}
             {u.status === 'superseded' && u.superseded_by && (
               <Notice color="amber">
                 이 단위는 대체됐다. <RLink to={`/units/${u.superseded_by}`}>대체 단위 보기</RLink>
@@ -331,7 +364,7 @@ export function FieldDiff({ before, after }: { before: any; after: any }) {
   const flat = (u: any) => (u ? { ...u, ...(u.extra ?? {}) } : {});
   const b = flat(before);
   const a = flat(after);
-  const skip = new Set(['id', 'version', 'created_at', 'updated_at', 'created_by', 'updated_by', 'extra', 'search_text', 'embedding', 'embedded_version', 'access', 'stale']);
+  const skip = new Set(['id', 'version', 'created_at', 'updated_at', 'created_by', 'updated_by', 'extra', 'search_text', 'embedding', 'embedded_version', 'access', 'stale', 'review_requested']);
   const keys = [...new Set([...Object.keys(b), ...Object.keys(a)])].filter(k => !skip.has(k));
   const str = (v: unknown) => (v === undefined || v === null ? '' : typeof v === 'string' ? v : JSON.stringify(v, null, 2));
   const changed = keys.filter(k => str(b[k]) !== str(a[k]));

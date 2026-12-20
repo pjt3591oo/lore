@@ -11,7 +11,7 @@ import { buildSearchText, getUnit, _internal } from './units.js';
 import { stableJson, cleanInput, localDate } from './util.js';
 import { JUDGE_MAX_UNITS, judgeEnabled, judgeRelations, type Judgment } from './judge.js';
 import { proposeInputSchema, unitInputSchema, type ProposeInput, type UnitInput, type UnitPatch } from './schema.js';
-import { EXTRA_FIELDS, LoreError, type Actor, type Principal, type Source, type Unit, type UnitExtra } from './types.js';
+import { EXTRA_FIELDS, LoreError, type Actor, type Principal, type ReviewRequest, type Source, type Unit, type UnitExtra } from './types.js';
 
 export const SKILL_MAX_FILES = 512;
 export const SKILL_MAX_BYTES = 16 * 1024 * 1024;
@@ -155,7 +155,7 @@ function hasScripts(u: { files?: { path: string }[] }): boolean {
 }
 
 function unitToInput(u: Unit): UnitInput {
-  const { id: _i, access: _a, version: _v, created_by: _c, updated_by: _u, created_at: _ca, updated_at: _ua, stale: _s, ...rest } = u;
+  const { id: _i, access: _a, version: _v, created_by: _c, updated_by: _u, created_at: _ca, updated_at: _ua, stale: _s, review_requested: _rr, ...rest } = u;
   return rest as unknown as UnitInput;
 }
 
@@ -260,6 +260,19 @@ async function similarUnits(candidate: UnitInput, excludeId: string | null, read
   const dup = new Set<string>();
   const conf = new Set<string>();
   const weak = new Set<string>();
+  // 고치는 단위와 links로 이어진 현행 단위는 유사도와 상관없이 판정에 넣는다. 그 단위의 값을 옮겨 적었을 가능성이 가장 크고,
+  // 막 만들어져 아직 임베딩이 없는 단위도 이렇게 해야 빠지지 않는다.
+  const outgoing = (candidate.links ?? []).map(l => l.target_id);
+  if (excludeId || outgoing.length) {
+    const linked = (
+      await db().query<{ id: string }>(
+        `SELECT id FROM units WHERE ($1::text IS NULL OR id <> $1) AND status = 'active' AND domain = ANY($2)
+            AND (($1::text IS NOT NULL AND links @> $3::jsonb) OR id = ANY($4)) ORDER BY updated_at DESC LIMIT 10`,
+        [excludeId, readable, JSON.stringify([{ target_id: excludeId }]), outgoing]
+      )
+    ).rows;
+    for (const r of linked) weak.add(r.id);
+  }
   const titleRows = (
     await db().query<{ id: string; sim: number; domain: string; type: string }>(
       `SELECT id, domain, type, bigm_similarity(lower(title), $1) sim FROM units
@@ -512,7 +525,7 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
   let status: ProposalRow['status'] = 'pending';
   let result_version: number | null = null;
   if (checks.auto_approvable) {
-    const r = await decide({ user: AUTO_REVIEWER, groups: [], scopes: ['read', 'propose'], auth: 'system' }, id, { decision: 'approve', note: '자동 승인 규칙' });
+    const r = await decide({ user: AUTO_REVIEWER, groups: [], scopes: ['read', 'propose'], auth: 'system' }, id, { decision: 'approve', note: '자동 승인 규칙', acknowledge_conflicts: true }); // 태그·링크·출처만 바뀌어 내용 모순은 생기지 않는다
     status = r.status;
     result_version = r.result_version;
   }
@@ -587,12 +600,20 @@ export async function decide(p: Principal, id: string, d: Decision): Promise<{ s
   // 비슷한 단위 찾기와 모순 판정(LLM 호출)은 오래 걸린다. 제안 행을 잠그기 전에 끝내 둔다.
   let preSim: Awaited<ReturnType<typeof judgeSimilar>> | undefined;
   if (d.decision !== 'reject') {
-    const pr0 = (await db().query('SELECT action, status, unit, checks, domain FROM proposals WHERE id = $1', [id])).rows[0] as Pick<ProposalRow, 'action' | 'status' | 'unit' | 'checks' | 'domain'> | undefined;
-    if (pr0?.status === 'pending' && pr0.action === 'create' && ownsDomain(p, domains, pr0.domain)) {
-      const parsed = unitInputSchema.safeParse(d.decision === 'approve_with_edits' ? { ...(pr0.unit ?? {}), ...cleanInput(d.edits ?? {}) } : pr0.unit ?? {});
-      if (parsed.success && (parsed.data.status ?? 'active') === 'active') {
+    const pr0 = (await db().query('SELECT action, status, unit, checks, domain, target_id FROM proposals WHERE id = $1', [id])).rows[0] as Pick<ProposalRow, 'action' | 'status' | 'unit' | 'checks' | 'domain' | 'target_id'> | undefined;
+    if (pr0?.status === 'pending' && (pr0.action === 'create' || pr0.action === 'update') && ownsDomain(p, domains, pr0.domain)) {
+      const patch = d.decision === 'approve_with_edits' ? { ...(pr0.unit ?? {}), ...cleanInput(d.edits ?? {}) } : pr0.unit ?? {};
+      let cand: UnitInput | undefined;
+      if (pr0.action === 'create') {
+        const parsed = unitInputSchema.safeParse(patch);
+        if (parsed.success) cand = parsed.data;
+      } else {
+        const cur = pr0.target_id ? await getUnit({ ...p, auth: 'system' }, pr0.target_id) : undefined;
+        if (cur) cand = mergedCandidate(cur, patch as UnitPatch);
+      }
+      if (cand && (cand.status ?? 'active') === 'active') {
         const known = d.decision === 'approve' ? pr0.checks?.judgments ?? [] : [];
-        preSim = await judgeSimilar(parsed.data, await similarUnits(parsed.data, null, await readableDomains(p)), known);
+        preSim = await judgeSimilar(cand, await similarUnits(cand, pr0.target_id ?? null, await readableDomains(p)), known);
       }
     }
   }
@@ -692,23 +713,42 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     }
     // 신규는 승인 시점의 지식으로 중복·충돌 후보를 다시 찾는다(제안 뒤에 반영된 단위 포함).
     // 후보를 그대로 둔 채 승인하면 같은 대상의 두 단위가 함께 현행이 되므로 검토자의 확인을 받는다.
-    if (pr.action === 'create' && candidate && (candidate.status ?? 'active') === 'active') {
+    // 수정도 같다. 개정한 내용과 어긋나는 다른 단위가 남으면 검토자가 확인해야 하고, 그 단위에는 재검토 요청을 붙인다.
+    let contradicting: Judgment[] = [];
+    if ((pr.action === 'create' || pr.action === 'update') && candidate && (candidate.status ?? 'active') === 'active') {
       // 제안 때 받은 판정은 내용이 그대로일 때만 다시 쓴다(수정 후 승인이면 다시 판정한다)
       const known = d.decision === 'approve' ? pr.checks.judgments ?? [] : [];
-      const sim = preSim ?? (await judgeSimilar(candidate, await similarUnits(candidate, null, await readableDomains(p)), known));
-      const open = [...new Set([...(pr.checks.duplicates ?? []), ...(pr.checks.conflicts ?? []), ...sim.duplicates, ...sim.conflicts])].filter(x => !supersede.includes(x));
+      const sim = preSim ?? (await judgeSimilar(candidate, await similarUnits(candidate, pr.target_id ?? null, await readableDomains(p)), known));
+      let open = [...new Set([...(pr.checks.duplicates ?? []), ...(pr.checks.conflicts ?? []), ...sim.duplicates, ...sim.conflicts])].filter(x => !supersede.includes(x) && x !== pr.target_id);
+      // 수정은 LLM이 모순·중복이라고 판정한 후보만 확인을 받는다. 유사도만으로 고른 후보까지 막으면 고칠 때마다 확인이 붙는다.
+      if (pr.action === 'update') {
+        const judged = new Set((sim.judgments ?? []).filter(j => j.relation === 'contradicts' || j.relation === 'duplicate').map(j => j.id));
+        open = open.filter(x => judged.has(x));
+      }
       const stillActive = open.length ? (await c.query<{ id: string }>(`SELECT id FROM units WHERE id = ANY($1) AND status = 'active'`, [open])).rows.map(r => r.id) : [];
       if (stillActive.length && !d.acknowledge_conflicts) {
         throw new LoreError(
           'conflict',
           `중복·충돌 후보를 확인해야 한다: ${stillActive.join(', ')}`,
-          '새 단위가 대체하는 단위는 supersede에 넣는다. 나머지 후보와 내용이 모순되지 않으면 acknowledge_conflicts: true로 승인한다. 같은 대상이면 반려하고 기존 단위의 update로 다시 제안받는다.'
+          pr.action === 'create'
+            ? '새 단위가 대체하는 단위는 supersede에 넣는다. 나머지 후보와 내용이 모순되지 않으면 acknowledge_conflicts: true로 승인한다. 같은 대상이면 반려하고 기존 단위의 update로 다시 제안받는다.'
+            : '확인한 뒤 acknowledge_conflicts: true로 승인한다. LLM이 모순이라고 판정한 단위에는 재검토 요청이 붙어, 그 단위 소유자가 고칠 때까지 검색 결과에 stale로 나온다. 이 개정으로 필요 없어진 단위는 supersede에 넣는다.'
         );
       }
+      // 내용이 그대로인 수정(재검토 확인 등)은 다른 단위에 요청을 붙이지 않는다. 요청이 서로 오가며 번지는 것을 막는다.
+      const CONTENT = ['title', 'summary', 'body', 'valid_from', 'valid_until', ...EXTRA_FIELDS[candidate.type]] as const;
+      const changed = pr.action === 'create' || CONTENT.some(k => stableJson((candidate as any)[k] ?? null) !== stableJson((current as any)?.[k] ?? null));
+      if (changed) contradicting = (sim.judgments ?? []).filter(j => j.relation === 'contradicts' && stillActive.includes(j.id));
     }
 
     const { unitId, version } = await apply(c, pr, patch, pr.proposed_by, actor, d.unit_id);
     for (const sid of supersede) await supersedeUnit(c, sid, unitId, pr.id, actor);
+    // 개정과 어긋난다고 판정된 단위에 재검토 요청을 붙인다. 그 단위가 다시 반영될 때까지 검색에서 stale로 보인다.
+    for (const j of contradicting) {
+      const req: ReviewRequest = { by_unit: unitId, proposal_id: pr.id, reason: j.reason, at: new Date().toISOString() };
+      const r = await c.query(`UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' RETURNING id`, [j.id, JSON.stringify(req)]);
+      if (r.rowCount) await audit(c, actor, 'review_requested', j.id, { ...req });
+    }
     const status = p.auth === 'system' ? 'auto_approved' : 'approved';
     await c.query(`UPDATE proposals SET status=$2, reviewed_by=$3, review_note=$4, decided_at=now(), result_version=$5, target_id=COALESCE(target_id,$6) WHERE id=$1`, [id, status, actor, d.note ?? null, version, unitId]);
     await audit(c, actor, d.audit_action ?? (d.decision === 'approve_with_edits' ? 'approve_with_edits' : status === 'auto_approved' ? 'auto_approve' : 'approve'), id, {
@@ -788,7 +828,7 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
     await c.query(
       `UPDATE units SET type=$2, title=$3, summary=$4, body=$5, domain=$6, tags=$7, status=$8, superseded_by=$9, sources=$10, owner=$11,
           valid_from=$12, valid_until=$13, reviewed_at=$14, review_interval_days=$15, links=$16, extra=$17, version=$18, updated_by=$19,
-          updated_at=now(), search_text=$20
+          updated_at=now(), search_text=$20, review_requested=NULL
         WHERE id=$1`,
       [unitId, base.type, base.title, base.summary, base.body, base.domain, base.tags ?? [], base.status ?? 'active', base.superseded_by ?? null,
         JSON.stringify(base.sources ?? []), base.owner, base.valid_from ?? null, base.valid_until ?? null,

@@ -176,9 +176,12 @@ export function ReviewDetail() {
         // 신규 제안에 후보가 남아 있으면 대체하거나 모순이 없음을 확인해야 승인할 수 있다
         const canSupersede = r.can_review && p.action !== 'deprecate';
         const openCandidates = candidates.filter(x => r.related?.[x]?.status === 'active' && !supersede.includes(x));
-        const needAck = p.action === 'create' && openCandidates.length > 0;
         const judgment = (x: string) => (p.checks.judgments ?? []).find((j: any) => j.id === x);
-        const dismissed = (p.checks.judgments ?? []).filter((j: any) => !candidates.includes(j.id));
+        // 수정은 LLM이 모순·중복으로 판정한 후보만 확인을 받는다(서버 규칙과 같다)
+        const ackTargets = p.action === 'update' ? openCandidates.filter(x => ['contradicts', 'duplicate'].includes(judgment(x)?.relation)) : openCandidates;
+        const needAck = (p.action === 'create' || p.action === 'update') && ackTargets.length > 0;
+        const flagged = openCandidates.filter(x => judgment(x)?.relation === 'contradicts');
+                const dismissed = (p.checks.judgments ?? []).filter((j: any) => !candidates.includes(j.id));
         const candidateList = (ids: string[]) => (
           <Flex direction="column" gap="2" mt="1">
             {ids.map(x => (
@@ -356,7 +359,12 @@ export function ReviewDetail() {
                         <Text as="label" size="2">
                           <Flex gap="2" align="start">
                             <Checkbox mt="1" checked={ack} onCheckedChange={v => setAck(v === true)} />
-                            <Text>대체하지 않는 후보 {openCandidates.length}건과 내용이 모순되지 않음을 확인했다</Text>
+                            <Text>
+                              {p.action === 'create'
+                                ? `대체하지 않는 후보 ${openCandidates.length}건과 내용이 모순되지 않음을 확인했다`
+                                : `모순·중복으로 판정된 후보 ${ackTargets.length}건을 확인했다`}
+                              {flagged.length > 0 && <Muted size="1"> (모순으로 판정된 {flagged.length}건에는 재검토 요청이 붙는다)</Muted>}
+                            </Text>
                           </Flex>
                         </Text>
                       )}

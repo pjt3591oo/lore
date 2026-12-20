@@ -421,6 +421,9 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
   const restore = !!opts.restore && p.auth === 'system';
   if (!p.scopes.includes('propose')) throw new LoreError('forbidden', '제안 권한(propose)이 없는 토큰이다.', '제안 권한이 있는 토큰을 발급받는다.');
   const input = proposeInputSchema.parse(cleanInput(raw));
+  // UTF-8이 아닌 글(예: Windows 명령줄의 CP949)은 서버에 오는 동안 U+FFFD(�)로 바뀌어 원래 글을 되찾을 수 없다. 그대로 받으면 지식이 깨진 채 남는다.
+  if (JSON.stringify(input).includes('\uFFFD'))
+    throw new LoreError('invalid_argument', '글자가 깨져 있다(U+FFFD).', '요청 본문을 UTF-8로 보낸다. Windows 명령줄에서 curl로 보낼 때는 내용을 UTF-8 파일로 저장해 --data-binary @파일로 보낸다.');
   if (input.unit?.tags) input.unit.tags = [...new Set(input.unit.tags)];
   // 같은 링크(관계와 대상이 같은 것)는 하나만 둔다
   if (input.unit?.links) input.unit.links = input.unit.links.filter((l, i, a) => a.findIndex(x => x.rel === l.rel && x.target_id === l.target_id) === i);
@@ -562,7 +565,6 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
   const checkPendingLimit = async (c: Tx) => {
     // 도메인 소유자가 뷰 페이지에서 직접 고치는 것은 세지 않는다. 자기 에이전트가 큐를 채워도 내용을 고칠 수 있어야 한다.
     if (p.auth === 'system' || opts.ownerEdit) return;
-    await c.query(`SELECT pg_advisory_xact_lock(hashtext('lore:pending:' || $1))`, [p.user]);
     // 대상이 그 사이 바뀌어 승인될 수 없는 수정 제안(낡은 제안)은 세지 않는다. 제안자가 어쩔 수 없이 한도에 갇히지 않게 한다.
     const n = Number(
       (
@@ -580,7 +582,23 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
 
   const id = 'pr_' + ulid();
   const actor = actorOf(p);
-  await tx(async c => {
+  const resent = await tx(async c => {
+    if (p.auth !== 'system') {
+      // 같은 사람의 제안은 차례로 처리한다(한도 세기와 같은 제안 찾기가 저장과 엇갈리지 않게)
+      await c.query(`SELECT pg_advisory_xact_lock(hashtext('lore:pending:' || $1))`, [p.user]);
+      // 응답을 못 받은 에이전트가 같은 제안을 다시 보내면 새로 만들지 않고 기다리는 제안을 돌려준다.
+      // 같은 변경이 두 건이면 검토자가 둘 다 승인하거나 하나만 반려하는 일이 생긴다.
+      const same = (
+        await c.query<{ id: string; checks: Checks }>(
+          `SELECT id, checks FROM proposals
+            WHERE status = 'pending' AND proposed_by->>'user' = $1 AND action = $2 AND target_id IS NOT DISTINCT FROM $3
+              AND unit IS NOT DISTINCT FROM $4::jsonb AND base_version IS NOT DISTINCT FROM $5
+            ORDER BY created_at LIMIT 1`,
+          [p.user, input.action, input.target_id ?? null, input.unit ?? null, input.base_version ?? null]
+        )
+      ).rows[0];
+      if (same) return same;
+    }
     await checkPendingLimit(c);
     await c.query(
       `INSERT INTO proposals (id, action, target_id, unit, reason, sources, base_version, domain, checks, proposed_by)
@@ -589,7 +607,19 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
     );
     await audit(c, actor, 'propose', id, { action: input.action, target_id: input.target_id ?? null });
     await audit(c, { kind: 'system', user: null }, 'check', id, { checks });
+    return undefined;
   });
+  if (resent) {
+    // 예전 제안에는 없는 검사 항목을 채운다(normalizeProposal과 같다)
+    const prev = { warnings: [], pending: [], referenced_by: [], ...(resent.checks as Partial<Checks>) } as Checks;
+    return {
+      proposal_id: resent.id,
+      status: 'pending' as ProposalRow['status'],
+      checks: { ...prev, warnings: [...prev.warnings, '같은 제안이 이미 검토를 기다리고 있어 새로 만들지 않았다. 이 proposal_id를 쓴다.'] },
+      review_url: `${config.publicUrl}/review/${resent.id}`,
+      result_version: null
+    };
+  }
 
   let status: ProposalRow['status'] = 'pending';
   let result_version: number | null = null;

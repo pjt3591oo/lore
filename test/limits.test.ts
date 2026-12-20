@@ -51,3 +51,21 @@ test('도메인 소유자는 대기 한도가 차도 뷰 페이지에서 직접 
   const other = await api(port, b, `/units/${unitId}/edit`, { method: 'POST', body: { unit: { summary: '남이 고친 요약이다.' }, reason: '보완', base_version: 2 } });
   assert.equal(other.status, 429, JSON.stringify(other.json));
 });
+
+test('응답을 못 받고 같은 제안을 다시 보내면 새로 만들지 않고 기다리는 제안을 돌려준다', async () => {
+  cli(env, 'user', 'set', 'retry', '--groups', 'staff');
+  const t = issue(env, 'retry', 'read,propose');
+  const body = { action: 'create', unit: { type: 'rule', title: '다시 보낸 제안 규칙', summary: '요약이다.', body: '본문이다.', domain: 'engineering', owner: 'platform-team' }, reason: '등록', sources: src };
+  const send = () => api(port, t, '/proposals', { method: 'POST', body });
+  const [a, b] = await Promise.all([send(), send()]);
+  const c = await send();
+  assert.equal(a.status, 200, JSON.stringify(a.json));
+  assert.equal(new Set([a.json.proposal_id, b.json.proposal_id, c.json.proposal_id]).size, 1, '동시에 보내도, 나중에 다시 보내도 한 건');
+  assert.ok(c.json.checks.warnings.some((w: string) => w.includes('이미 검토를 기다리고')));
+  // 내용이 다르면 새 제안이다
+  const d = await api(port, t, '/proposals', { method: 'POST', body: { ...body, unit: { ...body.unit, body: '고친 본문이다.' } } });
+  assert.notEqual(d.json.proposal_id, a.json.proposal_id);
+  // 철회한 뒤 다시 보내면 새로 만든다
+  await api(port, t, `/proposals/${a.json.proposal_id}/withdraw`, { method: 'POST', body: {} });
+  assert.notEqual((await send()).json.proposal_id, a.json.proposal_id);
+});

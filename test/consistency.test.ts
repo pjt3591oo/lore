@@ -94,7 +94,8 @@ describe('같은 대상이 두 단위로 나뉘지 않는다', () => {
 
   test('같은 내용의 신규 두 건이 함께 대기하면 서로 보이고, 하나만 반영된다', async () => {
     const p1 = await call(eng, 'lore_propose', rule('코드 리뷰 승인 인원 규칙'));
-    const p2 = await call(eng, 'lore_propose', rule('코드 리뷰 승인 인원 규칙'));
+    // 다른 에이전트가 같은 제목으로 낸 신규(본문이 조금 다르다). 똑같은 제안을 다시 보내는 것은 한 건으로 합쳐진다(limits.test)
+    const p2 = await call(eng, 'lore_propose', rule('코드 리뷰 승인 인원 규칙', { body: '코드 리뷰는 두 명이 승인해야 머지한다(다른 에이전트).' }));
     assert.deepEqual(p1.data.checks.pending, []);
     assert.deepEqual(p2.data.checks.pending, [p1.data.proposal_id]);
     assert.equal((await decide(engTok, p1.data.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).json.status, 'approved');
@@ -169,9 +170,12 @@ describe('대체와 폐기', () => {
     const d1 = await call(eng, 'lore_propose', { action: 'deprecate', target_id: x, reason: '규칙 폐지' });
     const d2 = await call(eng, 'lore_propose', { action: 'deprecate', target_id: x, reason: '규칙 폐지' });
     assert.deepEqual(d1.data.checks.referenced_by, [y]);
-    assert.deepEqual(d2.data.checks.pending, [d1.data.proposal_id]);
+    assert.equal(d2.data.proposal_id, d1.data.proposal_id, '같은 폐기 제안을 다시 보내면 기다리는 제안을 돌려준다');
+    // 다른 사람이 낸 같은 폐기 제안은 따로 쌓이고 서로 보인다
+    const d3 = (await api(port, hrTok, '/proposals', { method: 'POST', body: { action: 'deprecate', target_id: x, reason: '규칙 폐지' } })).json;
+    assert.deepEqual(d3.checks.pending, [d1.data.proposal_id]);
     assert.equal((await decide(engTok, d1.data.proposal_id)).json.result_version, 2);
-    assert.equal((await decide(engTok, d2.data.proposal_id)).status, 409);
+    assert.equal((await decide(engTok, d3.proposal_id)).status, 409);
     assert.equal((await call(eng, 'lore_propose', { action: 'deprecate', target_id: x, reason: 'r' })).error?.code, 'conflict');
     assert.equal((await readUnit(eng, x)).version, 2);
 

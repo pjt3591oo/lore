@@ -68,7 +68,8 @@ async function make(title: string, body: string, extra: Record<string, unknown> 
 describe('동시 처리', () => {
   test('같은 제목의 신규 5건을 동시에 승인해도 하나만 반영된다', async () => {
     const ps = [];
-    for (let i = 0; i < 5; i++) ps.push(await call(eng, 'lore_propose', rule('장애 대응 온콜 교대 규칙', '온콜은 매주 월요일 10시에 교대한다.')));
+    // 여러 에이전트가 같은 제목으로 낸 신규(본문이 조금씩 다르다). 똑같은 제안의 재전송은 한 건으로 합쳐진다(limits.test)
+    for (let i = 0; i < 5; i++) ps.push(await call(eng, 'lore_propose', rule('장애 대응 온콜 교대 규칙', `온콜은 매주 월요일 10시에 교대한다(제안 ${i}).`)));
     assert.equal(ps[4]!.data.checks.pending.length, 4);
     const rs = await Promise.all(ps.map(p => decide(engTok, p.data.proposal_id, ACK)));
     assert.deepEqual(rs.map(r => r.status).sort(), [200, 409, 409, 409, 409]);

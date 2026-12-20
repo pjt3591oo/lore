@@ -146,6 +146,21 @@ describe('스킬 파일 경로와 프롬프트 인자', () => {
   });
 });
 
+test('UTF-8이 아닌 바이트로 보낸 제안은 깨진 글자(U+FFFD)로 저장되지 않고 거절된다', async () => {
+  // CP949로 인코딩한 '경조 휴가'를 UTF-8이라고 하고 보낸다
+  const cp949 = Buffer.from([0xb0, 0xe6, 0xc1, 0xb6, 0x20, 0xc8, 0xde, 0xb0, 0xa1]);
+  const json = Buffer.concat([
+    Buffer.from('{"action":"create","unit":{"type":"fact","title":"'),
+    cp949,
+    Buffer.from('","summary":"s","body":"b","domain":"engineering","owner":"platform-team"},"reason":"r","sources":[{"title":"t","url":"https://example.com/x","checked_at":"2026-12-01"}]}')
+  ]);
+  const res = await fetch(`http://127.0.0.1:${port}/api/proposals`, { method: 'POST', headers: { authorization: `Bearer ${tok}`, 'content-type': 'application/json' }, body: json });
+  assert.equal(res.status, 400);
+  const j = (await res.json()) as any;
+  assert.match(j.error.message, /깨져/);
+  assert.match(j.error.hint, /UTF-8/);
+});
+
 describe('민감정보 검사', () => {
   const names = (t: string) => findSensitive(t).map(s => s.pattern);
   test('흔한 비밀 값과 개인정보를 찾는다', () => {

@@ -417,7 +417,7 @@ export async function isAutoApprovable(action: string, current: Unit | undefined
   return true;
 }
 
-export async function propose(p: Principal, raw: ProposeInput, opts: { restore?: boolean } = {}) {
+export async function propose(p: Principal, raw: ProposeInput, opts: { restore?: boolean; ownerEdit?: boolean } = {}) {
   const restore = !!opts.restore && p.auth === 'system';
   if (!p.scopes.includes('propose')) throw new LoreError('forbidden', '제안 권한(propose)이 없는 토큰이다.', '제안 권한이 있는 토큰을 발급받는다.');
   const input = proposeInputSchema.parse(cleanInput(raw));
@@ -540,7 +540,8 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
 
   /** 대기 제안 한도. 세기와 저장 사이에 같은 사람의 다른 제안이 끼어들지 못하게 사람별 잠금 안에서 센다(동시에 몰아 보내 한도를 넘기던 문제). */
   const checkPendingLimit = async (c: Tx) => {
-    if (p.auth === 'system') return;
+    // 도메인 소유자가 뷰 페이지에서 직접 고치는 것은 세지 않는다. 자기 에이전트가 큐를 채워도 내용을 고칠 수 있어야 한다.
+    if (p.auth === 'system' || opts.ownerEdit) return;
     await c.query(`SELECT pg_advisory_xact_lock(hashtext('lore:pending:' || $1))`, [p.user]);
     // 대상이 그 사이 바뀌어 승인될 수 없는 수정 제안(낡은 제안)은 세지 않는다. 제안자가 어쩔 수 없이 한도에 갇히지 않게 한다.
     const n = Number(

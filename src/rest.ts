@@ -105,6 +105,8 @@ export function restApi(): Hono<Env> {
     const body = z.object({ unit: unitPatchSchema, reason: z.string().min(1), base_version: z.number().int(), sources: proposeInputSchema.shape.sources }).parse(await c.req.json());
     const cur = await getUnit(p, c.req.param('id'));
     if (!cur) throw new LoreError('not_found', '단위를 찾을 수 없다.', '');
+    const domains = await loadDomains();
+    const ownerEdit = ownsDomain(p, domains, cur.domain) && ownsDomain(p, domains, body.unit.domain ?? cur.domain);
     const r = await propose(p, {
       action: 'update',
       target_id: cur.id,
@@ -112,13 +114,12 @@ export function restApi(): Hono<Env> {
       reason: body.reason,
       base_version: body.base_version,
       sources: body.sources?.length ? body.sources : cur.sources
-    });
-    const domains = await loadDomains();
+    }, { ownerEdit });
     // 소유자가 고쳐도 검사에 걸린 것이 있으면(요약과 본문 불일치, 다른 단위와의 모순·중복, 민감정보, 스크립트 변경)
     // 바로 반영하지 않고 검토 큐에 둔다. 걸린 내용은 응답의 held_by로 알려 화면에서 보여 준다.
     // 다른 도메인으로 옮기는 수정은 옮길 도메인의 소유자이기도 해야 바로 반영한다.
     const held = r.status === 'pending' ? holdReasons(r.checks) : [];
-    if (r.status === 'pending' && ownsDomain(p, domains, cur.domain) && ownsDomain(p, domains, body.unit.domain ?? cur.domain)) {
+    if (r.status === 'pending' && ownerEdit) {
       if (held.length === 0) {
         // 걸린 점이 없으면 남은 후보는 LLM 판정이 없는 유사도 후보뿐이다. 소유자가 직접 고친 것이니 확인한 것으로 본다.
         const d = await decide(p, r.proposal_id, { decision: 'approve', note: '뷰 페이지에서 소유자가 직접 수정', acknowledge_conflicts: true });
@@ -275,6 +276,9 @@ export function restApi(): Hono<Env> {
     requireAdmin(p);
     requireWrite(p);
     const b = z.object({ groups: z.array(z.string()) }).parse(await c.req.json());
+    // 자기 관리자 권한을 스스로 빼면 이 화면을 다시 쓸 수 없다(비활성화와 같은 규칙, CLI로는 할 수 있다)
+    if (c.req.param('name') === p.user && !b.groups.includes(config.adminGroup))
+      throw new LoreError('invalid_argument', `자기 계정에서 ${config.adminGroup} 그룹을 뺄 수 없다.`, '다른 관리자에게 맡기거나 CLI의 lore user set을 쓴다.');
     await upsertPrincipal(c.req.param('name'), b.groups);
     await audit(null, actorOf(p), 'principal_groups', c.req.param('name'), b);
     return c.json({ ok: true });

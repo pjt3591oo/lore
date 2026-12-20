@@ -15,6 +15,7 @@ before(async () => {
   cli(env, 'migrate');
   cli(env, 'domain', 'add', 'engineering', '--owner', 'platform-team');
   cli(env, 'user', 'set', 'burst', '--groups', 'staff');
+  cli(env, 'user', 'set', 'owner', '--groups', 'platform-team');
   server = await startServer(env);
 });
 after(() => server?.kill());
@@ -32,4 +33,21 @@ test('대기 제안 한도는 한꺼번에 몰아 보내도 넘지 않는다', a
   const codes = rs.map(r => r.status);
   assert.equal(codes.filter(c => c === 200).length, 5, JSON.stringify(codes));
   assert.equal(codes.filter(c => c === 429).length, 25, JSON.stringify(codes));
+});
+
+test('도메인 소유자는 대기 한도가 차도 뷰 페이지에서 직접 고칠 수 있고, 소유자가 아니면 한도에 걸린다', async () => {
+  const t = issue(env, 'owner', 'read,propose');
+  const create = (i: number) =>
+    api(port, t, '/proposals', { method: 'POST', body: { action: 'create', unit: { type: 'rule', title: `소유자 제안 ${i}번 규칙`, summary: '요약이다.', body: `본문 ${i}이다.`, domain: 'engineering', owner: 'platform-team' }, reason: '등록', sources: src } });
+  const first = await create(0);
+  const unitId = (await api(port, t, `/proposals/${first.json.proposal_id}/decision`, { method: 'POST', body: { decision: 'approve', acknowledge_conflicts: true } })).json.unit_id;
+  for (let i = 1; i <= 5; i++) assert.equal((await create(i)).status, 200);
+  assert.equal((await create(6)).status, 429);
+  const edit = await api(port, t, `/units/${unitId}/edit`, { method: 'POST', body: { unit: { summary: '소유자가 고친 요약이다.' }, reason: '바로잡음', base_version: 1 } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.json));
+  assert.equal(edit.json.status, 'approved');
+  // burst는 소유자가 아니다: 직접 수정 경로로도 한도를 피하지 못한다
+  const b = issue(env, 'burst', 'read,propose');
+  const other = await api(port, b, `/units/${unitId}/edit`, { method: 'POST', body: { unit: { summary: '남이 고친 요약이다.' }, reason: '보완', base_version: 2 } });
+  assert.equal(other.status, 429, JSON.stringify(other.json));
 });

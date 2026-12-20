@@ -78,6 +78,8 @@ test('관리자는 화면에서 다른 사람을 비활성화하고, 자기 자�
   const mover = issue(env, 'mover', 'read');
   const self = await api(port, boss, '/principals/boss/disable', { method: 'POST' });
   assert.equal(self.status, 400);
+  assert.equal((await api(port, boss, '/principals/boss', { method: 'PUT', body: { groups: ['people-team'] } })).status, 400, '자기 관리자 그룹은 못 뺀다');
+  assert.equal((await api(port, boss, '/principals/boss', { method: 'PUT', body: { groups: ['lore-admins', 'people-team'] } })).status, 200);
   assert.equal(await me(boss), 200);
   const r = await api(port, boss, '/principals/mover/disable', { method: 'POST' });
   assert.equal(r.status, 200, JSON.stringify(r.json));

@@ -7,10 +7,13 @@ import { baseEnv, cli, resetDb, TEST_DB } from './helpers.js';
 process.env.DATABASE_URL = TEST_DB;
 process.env.LORE_EMBED_URL = 'http://127.0.0.1:9';
 process.env.LORE_LLM_URL = '';
+delete process.env.LORE_LAUNCH_DATE;
 const env = baseEnv(0, { LORE_EMBED_URL: 'none', LORE_LLM_URL: '' });
 const { db, closeDb } = await import('../src/db.js');
 const { repairJobs, runOneJob, purgeOld } = await import('../src/core/jobs.js');
 const { connectionReport } = await import('../src/core/usage.js');
+const { isAutoApprovable, launchDate } = await import('../src/core/proposals.js');
+const { localDate } = await import('../src/core/util.js');
 const q = async (sql: string, params: unknown[] = []) => (await db().query(sql, params)).rows;
 
 before(async () => {
@@ -63,6 +66,25 @@ test('끝난 작업과 보존 기간이 지난 로그를 지운다', async () =>
   assert.deepEqual((await q(`SELECT payload->>'unit_id' u FROM jobs WHERE status = 'done' AND payload->>'unit_id' IN ('old','new')`)).map(r => r.u), ['new']);
   assert.equal((await q(`SELECT count(*)::int n FROM tool_calls`))[0].n, 1);
   assert.deepEqual((await q(`SELECT status FROM connections ORDER BY status`)).map(r => r.status), [200, 401], '인증 실패 기록은 7일만 둔다');
+});
+
+test('운영 시작일은 DB에 남아 서버를 다시 띄우거나 서버가 여럿이어도 바뀌지 않는다', async () => {
+  // 처음 마이그레이션한 날
+  assert.equal(await launchDate(), localDate());
+  const cur = { tags: ['db'], links: [], sources: [] } as any;
+  assert.equal(await isAutoApprovable('update', cur, { tags: ['db', '권한'] }), false, '운영 4주 안에는 사람이 검토한다');
+
+  // 4주 넘게 운영한 DB. 다시 마이그레이션(서버 재시작)해도 그대로다.
+  await q(`UPDATE settings SET value = '"2020-01-01"' WHERE key = 'launch_date'`);
+  cli(env, 'migrate');
+  assert.equal(await launchDate(), '2020-01-01');
+  assert.equal(await isAutoApprovable('update', cur, { tags: ['db', '권한'] }), true);
+
+  // 이 기능 전부터 쓰던 DB: 감사 로그의 첫날을 시작일로 삼는다
+  await q(`DELETE FROM settings WHERE key = 'launch_date'`);
+  await q(`INSERT INTO audit_log (at, actor, action) VALUES ('2021-03-01T10:00:00+09:00', '{"kind":"system"}', 'propose')`);
+  cli(env, 'migrate');
+  assert.equal(await launchDate(), '2021-03-01');
 });
 
 test('연결 보고서는 기간 안의 요청을 클라이언트별로 묶는다', async () => {

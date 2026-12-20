@@ -72,6 +72,14 @@ export async function migrate(): Promise<string[]> {
       await c.query('COMMIT');
       applied.push(f);
     }
+    // 운영 시작일을 한 번만 정해 DB에 남긴다. 이미 쓰던 DB면 감사 로그의 첫날이 시작일이다.
+    // 서버마다, 다시 띄울 때마다 오늘로 정하면 자동 승인을 막는 4주가 배포할 때마다 다시 시작된다.
+    await c.query(
+      `INSERT INTO settings (key, value)
+       SELECT 'launch_date', to_jsonb(COALESCE((SELECT (min(at) AT TIME ZONE $1)::date FROM audit_log), (now() AT TIME ZONE $1)::date)::text)
+       ON CONFLICT (key) DO NOTHING`,
+      [config.timeZone]
+    );
     return applied;
   } catch (e) {
     await c.query('ROLLBACK').catch(() => {});

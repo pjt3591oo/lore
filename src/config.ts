@@ -30,7 +30,8 @@ export const config = {
   /** 날짜(유효 기간, 재검토일, 오늘)를 셀 시간대. 회사가 쓰는 달력의 날짜와 맞춘다. */
   timeZone: env.LORE_TZ || 'Asia/Seoul',
   /** 운영 시작일. 이 날부터 4주 동안은 모든 제안을 사람이 검토한다. */
-  launchDate: env.LORE_LAUNCH_DATE ?? new Intl.DateTimeFormat('en-CA', { timeZone: env.LORE_TZ || 'Asia/Seoul' }).format(new Date()),
+  // 비우면 DB에 처음 남긴 날(settings.launch_date)을 쓴다. 서버를 다시 띄울 때마다 바뀌면 4주가 끝나지 않는다.
+  launchDate: env.LORE_LAUNCH_DATE ?? '',
   autoApproveAfterDays: Number(env.LORE_AUTO_APPROVE_AFTER_DAYS ?? 28),
   /** 한 사용자가 검토 대기로 쌓아 둘 수 있는 제안 수. 에이전트가 반복 제안으로 검토 큐를 채우는 것을 막는다. */
   maxPendingPerUser: Number(env.LORE_MAX_PENDING_PER_USER ?? 50),

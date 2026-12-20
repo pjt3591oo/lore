@@ -123,7 +123,7 @@ docker compose --profile app up -d --build
 | `LORE_MIN_VECTOR_SIM` | `0.5` | 벡터 검색 결과로 인정할 최소 코사인 유사도 |
 | `LORE_OAUTH_ISSUER` | (없음) | 인가 서버 issuer. 비우면 개인 액세스 토큰만 받는다 |
 | `LORE_OAUTH_AUDIENCE`, `LORE_OAUTH_GROUPS_CLAIM` | `lore`, `groups` | JWT 검증 기준 |
-| `LORE_LAUNCH_DATE` | 서버 시작일 | 운영 시작일. 이 날부터 28일 동안은 모든 제안을 사람이 검토한다 |
+| `LORE_LAUNCH_DATE` | DB에 남긴 날 | 운영 시작일. 이 날부터 28일 동안은 모든 제안을 사람이 검토한다. 비우면 처음 마이그레이션한 날(이미 쓰던 DB면 감사 로그의 첫날)을 DB에 남겨 쓴다 |
 | `LORE_ADMIN_GROUP`, `LORE_SECURITY_GROUP` | `lore-admins`, `security-reviewers` | 관리자, 스킬 scripts/ 보안 검토 그룹 |
 | `LORE_IP_ALLOWLIST` | (없음) | 허용할 클라이언트 CIDR(쉼표). Claude 웹 연결 시 Anthropic IP 대역을 넣는다 |
 | `LORE_TRUST_PROXY` | (없음) | `1`이면 `X-Forwarded-For`로 클라이언트 IP를 판단한다 |

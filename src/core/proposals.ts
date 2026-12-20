@@ -389,9 +389,16 @@ async function judgeSimilar(
   return { duplicates: [...dup], conflicts: [...conf], judgments, ...(sim.degraded ? { degraded: true } : {}) };
 }
 
+/** 운영 시작일: LORE_LAUNCH_DATE, 없으면 처음 마이그레이션할 때 DB에 남긴 날 */
+export async function launchDate(): Promise<string> {
+  if (config.launchDate) return config.launchDate;
+  const v = (await db().query<{ value: string }>(`SELECT value FROM settings WHERE key = 'launch_date'`)).rows[0]?.value;
+  return typeof v === 'string' ? v : localDate();
+}
+
 /** 운영 4주 뒤에만, tags 추가·related 링크 추가·깨진 출처 링크 교체만으로 이뤄진 update를 자동 승인한다. */
 export async function isAutoApprovable(action: string, current: Unit | undefined, patch: UnitPatch | undefined, now = new Date()): Promise<boolean> {
-  const launch = new Date(config.launchDate + 'T00:00:00Z').getTime();
+  const launch = new Date((await launchDate()) + 'T00:00:00Z').getTime();
   if (now.getTime() < launch + config.autoApproveAfterDays * 86_400_000) return false;
   if (action !== 'update' || !current || !patch) return false;
   const keys = Object.keys(patch).filter(k => stableJson((patch as any)[k]) !== stableJson((current as any)[k]));

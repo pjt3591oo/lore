@@ -8,7 +8,7 @@ import { actorOf, audit, enqueue } from './audit.js';
 import { isAdmin, loadDomains, ownsDomain, readableDomains, type DomainRow } from './access.js';
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
 import { buildSearchText, getUnit, _internal } from './units.js';
-import { stableJson, cleanInput } from './util.js';
+import { stableJson, cleanInput, localDate } from './util.js';
 import { JUDGE_MAX_UNITS, judgeEnabled, judgeRelations, type Judgment } from './judge.js';
 import { proposeInputSchema, unitInputSchema, type ProposeInput, type UnitInput, type UnitPatch } from './schema.js';
 import { EXTRA_FIELDS, LoreError, type Actor, type Principal, type Source, type Unit, type UnitExtra } from './types.js';
@@ -218,7 +218,7 @@ async function validateCandidate(
   if (candidate.type === 'prompt') errors.push(...validatePrompt(candidate));
   if (candidate.valid_from && candidate.valid_until && candidate.valid_until < candidate.valid_from) errors.push('valid_until이 valid_from보다 앞선다');
   // 검토일을 앞날로 적으면 재검토 기한이 그만큼 밀려 낡은 지식이 드러나지 않는다(시간대 차이로 하루는 봐준다)
-  if (candidate.reviewed_at && candidate.reviewed_at > new Date(Date.now() + 86_400_000).toISOString().slice(0, 10)) errors.push(`reviewed_at이 앞날이다: ${candidate.reviewed_at}`);
+  if (candidate.reviewed_at && candidate.reviewed_at > localDate()) errors.push(`reviewed_at이 앞날이다: ${candidate.reviewed_at}`);
 
   if (candidate.status === 'superseded') {
     if (!candidate.superseded_by) errors.push('status가 superseded면 superseded_by가 필요하다');
@@ -381,6 +381,8 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
   if (!p.scopes.includes('propose')) throw new LoreError('forbidden', '제안 권한(propose)이 없는 토큰이다.', '제안 권한이 있는 토큰을 발급받는다.');
   const input = proposeInputSchema.parse(cleanInput(raw));
   if (input.unit?.tags) input.unit.tags = [...new Set(input.unit.tags)];
+  // 스킬 파일은 경로 순으로 둔다. 같은 폴더를 다른 순서로 읽어도 같은 내용으로 본다.
+  if (input.unit?.files) input.unit.files = [...input.unit.files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const checks: Checks = { missing_fields: [], errors: [], duplicates: [], conflicts: [], sensitive: [], security_review_required: false, auto_approvable: false, warnings: [], pending: [], referenced_by: [] };
   const domains = await loadDomains();
   const readable = await readableDomains(p);
@@ -394,7 +396,7 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
   if (input.action === 'update') {
     if (!input.base_version) throw new LoreError('invalid_argument', 'update에는 base_version이 필요하다.', 'lore_read로 읽은 version을 넣는다.');
     if (current!.version !== input.base_version) {
-      throw new LoreError('conflict', `그 사이 v${current!.version}이 반영됐다(base_version ${input.base_version}).`, 'lore_read로 최신 버전을 다시 읽고 제안한다.');
+      throw new LoreError('conflict', `그 사이 버전 v${current!.version}이 반영됐다(base_version ${input.base_version}).`, 'lore_read로 최신 버전을 다시 읽고 제안한다.');
     }
   }
   if (input.action === 'deprecate' && current!.status !== 'active') {
@@ -520,7 +522,9 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
 export async function getProposal(p: Principal, id: string): Promise<ProposalRow | undefined> {
   const row = (await db().query('SELECT pr.*, u.domain AS target_domain, u.version AS target_version FROM proposals pr LEFT JOIN units u ON u.id = pr.target_id WHERE pr.id = $1', [id])).rows[0];
   if (!row) return undefined;
-  if (!(await readableDomains(p)).includes(row.domain)) return undefined;
+  const readable = await readableDomains(p);
+  if (!readable.includes(row.domain)) return undefined;
+  if (row.target_domain && !readable.includes(row.target_domain) && row.proposed_by?.user !== p.user) return undefined;
   return normalizeProposal(row);
 }
 
@@ -537,11 +541,13 @@ export async function listProposals(p: Principal, opts: { status?: string; limit
     await db().query(
       `SELECT pr.*, u.title AS target_title, u.domain AS target_domain, u.version AS target_version FROM proposals pr LEFT JOIN units u ON u.id = pr.target_id
         WHERE pr.domain = ANY($1) AND ($2::text IS NULL OR pr.status = $2)
+          -- 대상 단위가 지금 읽을 수 없는 도메인에 있으면 자기 제안만 보인다(제목은 가린다)
+          AND (u.id IS NULL OR u.domain = ANY($1) OR pr.proposed_by->>'user' = $4)
         ORDER BY pr.created_at DESC LIMIT $3`,
-      [readable, opts.status ?? null, opts.limit ?? 100]
+      [readable, opts.status ?? null, opts.limit ?? 100, p.user]
     )
   ).rows;
-  return rows.map(r => ({ ...normalizeProposal(r), target_title: r.target_title ?? null, can_review: r.status === 'pending' && canReview(p, domains, r), outdated: isOutdated(r) }));
+  return rows.map(r => ({ ...normalizeProposal(r), target_title: r.target_domain && !readable.includes(r.target_domain) ? null : r.target_title ?? null, can_review: r.status === 'pending' && canReview(p, domains, r), outdated: isOutdated(r) }));
 }
 
 /** 제안 뒤에 대상 단위가 바뀌어 그대로는 승인할 수 없는 수정 제안 */
@@ -551,6 +557,8 @@ export function isOutdated(pr: { action: string; status: string; base_version: n
 
 /** 검토 화면을 열 수 있는지. 단위를 다른 도메인으로 옮기는 제안은 원래 도메인 소유자도 볼 수 있고(반려), 승인은 양쪽 소유자여야 한다. */
 export function canReview(p: Principal, domains: DomainRow[], pr: { domain: string; checks: Checks; target_domain?: string | null }): boolean {
+  // 읽기 전용 토큰은 검토할 수 없다(승인·반려 버튼을 보이지 않는다)
+  if (p.auth !== 'system' && !p.scopes.includes('propose')) return false;
   if (pr.checks.security_review_required) return isAdmin(p) || p.groups.includes(config.securityGroup);
   return ownsDomain(p, domains, pr.domain) || (!!pr.target_domain && ownsDomain(p, domains, pr.target_domain));
 }
@@ -629,7 +637,7 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     if (pr.action !== 'create') {
       if (!cur) throw new LoreError('not_found', `단위를 찾을 수 없다: ${pr.target_id}`, '');
       if (pr.action === 'update' && pr.base_version !== cur.version) {
-        throw new LoreError('conflict', `제안 이후 v${cur.version}이 반영됐다.`, '이 제안은 반려하고, 제안자에게 최신 버전으로 다시 제안하도록 요청한다.');
+        throw new LoreError('conflict', `제안 이후 버전 v${cur.version}이 반영됐다.`, '이 제안은 반려하고, 제안자에게 최신 버전으로 다시 제안하도록 요청한다.');
       }
       if (pr.action === 'deprecate' && cur.status !== 'active') {
         throw new LoreError('conflict', `이미 현행이 아닌 단위다(${cur.status}).`, '이 제안은 반려한다.');
@@ -651,6 +659,19 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
       if (v.errors.length) throw new LoreError('invalid_argument', v.errors.join('; '), '');
       if (scriptsChanged(pr.action, current, candidate) && !securityReviewer) {
         throw new LoreError('forbidden', 'scripts/가 포함된 스킬은 보안 검토 그룹이 승인해야 한다.', `${config.securityGroup} 그룹 구성원에게 검토를 요청한다.`);
+      }
+      // 수정 후 승인으로 고친 필드에 민감정보가 새로 들어가면 반영하지 않는다.
+      // 검토 화면의 '민감정보 패턴 없음'은 제안 내용만 본 결과라, 고친 내용은 아무도 확인하지 않은 채 공개된다.
+      if (d.decision === 'approve_with_edits') {
+        const before = new Set(pr.checks.sensitive.map(x => x.pattern));
+        const added = findSensitive(allStrings(d.edits).join('\n')).filter(x => !before.has(x.pattern));
+        if (added.length) {
+          throw new LoreError(
+            'invalid_argument',
+            `수정한 내용에 민감정보로 보이는 값이 있다: ${added.map(x => x.pattern).join(', ')}`,
+            '그 값을 지우고 다시 승인한다. 꼭 필요한 내용이면 그 내용으로 제안을 다시 받아 검사 결과를 보고 승인한다.'
+          );
+        }
       }
     }
     // 단위를 옮기거나 다른 도메인에 반영하려면 관련된 모든 도메인의 소유자여야 한다
@@ -722,7 +743,7 @@ function splitExtra(u: Record<string, any>): { base: Record<string, any>; extra:
 
 /** 승인된 변경을 단위에 반영하고 새 버전을 이력에 남긴다. */
 async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, reviewer: Actor, forcedId?: string): Promise<{ unitId: string; version: number }> {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDate();
   let unitId: string;
   let version: number;
   // 같은 제목의 신규 두 건이 동시에 승인돼도 하나만 반영되도록 잠근다
@@ -751,7 +772,7 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
     const cur = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1 FOR UPDATE`, [pr.target_id])).rows[0];
     if (!cur) throw new LoreError('not_found', `단위를 찾을 수 없다: ${pr.target_id}`, '');
     if (pr.action === 'update' && pr.base_version !== cur.version) {
-      throw new LoreError('conflict', `제안 이후 v${cur.version}이 반영됐다.`, '제안자에게 최신 버전으로 다시 제안하도록 요청한다.');
+      throw new LoreError('conflict', `제안 이후 버전 v${cur.version}이 반영됐다.`, '제안자에게 최신 버전으로 다시 제안하도록 요청한다.');
     }
     if (pr.action === 'deprecate' && cur.status !== 'active') throw new LoreError('conflict', `이미 현행이 아닌 단위다(${cur.status}).`, '');
     const merged = pr.action === 'deprecate' ? { ...cur, ...cur.extra, status: 'deprecated' } : { ...cur, ...cur.extra, ...patch };
@@ -784,15 +805,23 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
 
 export async function unitHistory(p: Principal, id: string) {
   if (!(await getUnit(p, id))) return undefined;
+  const readable = await readableDomains(p);
   const versions = (
     await db().query(
-      `SELECT v.version, v.created_at, v.proposal_id, v.snapshot, pr.reason, pr.proposed_by, pr.reviewed_by
+      `SELECT v.version, v.created_at, v.proposal_id, v.snapshot, pr.reason, pr.proposed_by, pr.reviewed_by, pr.domain AS proposal_domain
          FROM unit_versions v LEFT JOIN proposals pr ON pr.id = v.proposal_id WHERE v.unit_id = $1 ORDER BY v.version DESC`,
       [id]
     )
   ).rows;
+  // 단위가 읽을 수 없는 도메인에 있던 때의 버전은 내용과 이유를 가린다(언제, 누가 바꿨는지는 남긴다)
+  const hiddenProposals = new Set<string>();
+  const shown = versions.map(({ proposal_domain, ...v }) => {
+    if (readable.includes(v.snapshot?.domain) && (!proposal_domain || readable.includes(proposal_domain))) return v;
+    if (v.proposal_id) hiddenProposals.add(v.proposal_id);
+    return { ...v, snapshot: null, reason: null, redacted: true };
+  });
   const audits = (
     await db().query(`SELECT at, actor, action, target, detail FROM audit_log WHERE target = $1 OR target IN (SELECT proposal_id FROM unit_versions WHERE unit_id = $1) ORDER BY at`, [id])
-  ).rows;
-  return { versions, audit: audits };
+  ).rows.map(a => (hiddenProposals.has(a.target) ? { ...a, detail: {}, redacted: true } : a));
+  return { versions: shown, audit: audits };
 }

@@ -67,13 +67,14 @@ export async function skillZip(p: Principal, name: string): Promise<Uint8Array> 
 }
 
 export function renderTemplate(template: string, args: Record<string, string>): string {
-  return template.replace(/\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}/g, (_, k: string) => args[k] ?? '');
+  // args에 직접 든 값만 쓴다. constructor 같은 이름이 Object의 속성으로 풀리지 않게 한다.
+  return template.replace(/\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}/g, (_, k: string) => (Object.hasOwn(args, k) ? String(args[k]) : ''));
 }
 
 export async function promptGet(p: Principal, name: string, args: Record<string, string> = {}) {
   const pr = (await publishedPrompts(p)).find(x => x.extra.prompt_name === name);
   if (!pr) throw new LoreError('not_found', `프롬프트를 찾을 수 없다: ${name}`, "lore_catalog에 type: 'prompt'를 주어 프롬프트 목록을 본다.");
-  const missing = (pr.extra.arguments ?? []).filter(a => a.required && !args[a.name]).map(a => a.name);
+  const missing = (pr.extra.arguments ?? []).filter(a => a.required && !(Object.hasOwn(args, a.name) && args[a.name])).map(a => a.name);
   if (missing.length) throw new LoreError('invalid_argument', `필수 인자가 없다: ${missing.join(', ')}`, '');
   return {
     prompt: { id: pr.id, name, title: pr.title, version: pr.version },

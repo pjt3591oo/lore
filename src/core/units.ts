@@ -3,7 +3,7 @@ import { db } from '../db.js';
 import { config } from '../config.js';
 import { embed, embeddingsEnabled, toVectorLiteral } from './embed.js';
 import { effectiveReadGroups, loadDomains, readableDomains } from './access.js';
-import { cleanInput } from './util.js';
+import { cleanInput, localDate } from './util.js';
 import {
   DEFAULT_REVIEW_INTERVAL,
   EXTRA_FIELDS,
@@ -32,10 +32,20 @@ export function reviewInterval(type: UnitType, explicit: number | null): number 
   return explicit ?? DEFAULT_REVIEW_INTERVAL[type] ?? null;
 }
 
+/** 유효 기간이 있으면 기간과 시행 여부(in_effect). 오늘이 valid_from 전이거나 valid_until 뒤면 false. */
+export function validity(u: { valid_from?: string | null; valid_until?: string | null }, today = localDate()): { valid_from?: string; valid_until?: string; in_effect?: boolean } {
+  if (!u.valid_from && !u.valid_until) return {};
+  return {
+    ...(u.valid_from ? { valid_from: u.valid_from } : {}),
+    ...(u.valid_until ? { valid_until: u.valid_until } : {}),
+    in_effect: (!u.valid_from || u.valid_from <= today) && (!u.valid_until || today <= u.valid_until)
+  };
+}
+
 export function isStale(u: { type: UnitType; status: string; reviewed_at: string; review_interval_days: number | null; valid_until?: string | null }, today = new Date()): boolean {
   if (u.status !== 'active') return false;
   // 유효 기간이 끝났는데 현행으로 남은 단위
-  if (u.valid_until && u.valid_until < today.toISOString().slice(0, 10)) return true;
+  if (u.valid_until && u.valid_until < localDate(today)) return true;
   const days = reviewInterval(u.type, u.review_interval_days);
   if (!days) return false;
   const due = new Date(u.reviewed_at + 'T00:00:00Z').getTime() + days * 86_400_000;
@@ -91,7 +101,8 @@ function decodeCursor(c?: string): number {
 }
 
 function domainFilterSql(param: string): string {
-  return `(u.domain = ${param} OR u.domain LIKE ${param} || '/%')`;
+  // LIKE를 쓰면 도메인 이름의 _와 %가 와일드카드로 풀린다. 접두사를 글자 그대로 비교한다.
+  return `(u.domain = ${param} OR left(u.domain, length(${param}) + 1) = ${param} || '/')`;
 }
 
 // ───────────── 목록 ─────────────
@@ -206,6 +217,7 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
     filter += ` AND u.type = $${params.length}`;
   }
   if (opts.domain) {
+    if (!readable.includes(opts.domain)) throw new LoreError('not_found', `도메인을 찾을 수 없다: ${opts.domain}`, 'lore_catalog를 domain 없이 불러 도메인 트리를 본다.');
     params.push(opts.domain);
     filter += ` AND ${domainFilterSql('$' + params.length)}`;
   }
@@ -263,7 +275,7 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
   const rows = page.length
     ? (
         await db().query(
-          `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, valid_until, superseded_by, version, updated_at FROM units WHERE id = ANY($1)`,
+          `SELECT id, type, title, summary, domain, status, reviewed_at, review_interval_days, valid_from, valid_until, superseded_by, version, updated_at FROM units WHERE id = ANY($1)`,
           [page.map(([id]) => id)]
         )
       ).rows
@@ -281,6 +293,8 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
       status: r.status,
       ...(r.superseded_by ? { superseded_by: r.superseded_by } : {}),
       stale: isStale(r),
+      // 유효 기간이 있는 단위는 기간과 지금 시행 중인지를 싣는다(개정 전·후 규정이 둘 다 현행으로 나올 때 고르는 근거)
+      ...validity(r),
       score: Math.round((s / maxScore) * 1000) / 1000,
       version: r.version,
       updated_at: new Date(r.updated_at).toISOString()
@@ -312,7 +326,8 @@ export async function getUnit(p: Principal, id: string, version?: number): Promi
   if (row.status === 'draft' && row.created_by?.user !== p.user) return undefined;
   if (version && version !== row.version) {
     const snap = (await db().query('SELECT snapshot FROM unit_versions WHERE unit_id = $1 AND version = $2', [id, version])).rows[0];
-    if (!snap) return undefined;
+    // 옛 버전은 그때의 도메인 권한을 따른다. 비공개 도메인에서 공개 도메인으로 옮긴 단위의 옛 내용이 새지 않게 한다.
+    if (!snap || !readable.includes(snap.snapshot.domain)) return undefined;
     return rowToUnit({ ...snap.snapshot }, eff.get(snap.snapshot.domain) ?? ['all']);
   }
   return rowToUnit(row, eff.get(row.domain)!);

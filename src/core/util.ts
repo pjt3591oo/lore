@@ -1,4 +1,13 @@
 import { LoreError } from './types.js';
+import { config } from '../config.js';
+
+const dayFmt = new Map<string, Intl.DateTimeFormat>();
+/** 설정한 시간대(LORE_TZ, 기본 Asia/Seoul)의 날짜 YYYY-MM-DD. UTC 날짜를 쓰면 한국에서는 오전 9시 전까지 하루 늦다. */
+export function localDate(d: Date = new Date(), timeZone = config.timeZone): string {
+  let f = dayFmt.get(timeZone);
+  if (!f) dayFmt.set(timeZone, (f = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })));
+  return f.format(d);
+}
 
 /** 키 순서와 무관한 JSON 문자열. jsonb는 키 순서를 바꾸므로 비교에 이것을 쓴다. */
 export function stableJson(v: unknown): string {

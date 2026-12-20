@@ -19,6 +19,7 @@ interface Me {
   user: string;
   groups: string[];
   scopes: string[];
+  can_propose?: boolean;
   auth: string;
   admin: boolean;
 }
@@ -219,7 +220,7 @@ function Shell({ me, onLogout, appearance, toggleAppearance }: { me: Me; onLogou
           <Routes>
             <Route path="/" element={<Explore />} />
             <Route path="/units/:id" element={<UnitDetail />} />
-            <Route path="/review" element={<ReviewQueue />} />
+            <Route path="/review" element={<ReviewQueue canPropose={me.can_propose !== false} />} />
             <Route path="/review/:id" element={<ReviewDetail />} />
             <Route path="/skills" element={<Skills />} />
             <Route path="/usage" element={<Usage />} />

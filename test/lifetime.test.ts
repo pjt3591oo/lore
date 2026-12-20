@@ -1,0 +1,72 @@
+// 지식 수명: 유효 기간이 나뉜 개정 전·후 규정, 시간대에 맞춘 날짜.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import type { ChildProcess } from 'node:child_process';
+import { api, baseEnv, cli, issue, resetDb, startServer } from './helpers.js';
+import { localDate } from '../src/core/util.js';
+import { isStale, validity } from '../src/core/units.js';
+
+const port = 19560 + Math.floor(Math.random() * 30);
+const env = baseEnv(port, { LORE_LAUNCH_DATE: '2020-01-01', LORE_LLM_URL: '' });
+let server: ChildProcess;
+let hr: string;
+const src = [{ title: '취업규칙', url: 'https://example.com/rules', checked_at: '2026-12-01' }];
+
+before(async () => {
+  await resetDb();
+  cli(env, 'migrate');
+  cli(env, 'domain', 'add', 'hr', '--owner', 'people-team');
+  cli(env, 'user', 'set', 'people', '--groups', 'people-team');
+  hr = issue(env, 'people', 'read,propose');
+  server = await startServer(env);
+});
+after(() => server?.kill());
+
+test('날짜는 설정한 시간대로 센다', () => {
+  // 한국 시각 2026-12-21 08:30은 UTC로 2026-12-20 23:30이다
+  const t = new Date('2026-12-20T23:30:00Z');
+  assert.equal(localDate(t, 'Asia/Seoul'), '2026-12-21');
+  assert.equal(localDate(t, 'UTC'), '2026-12-20');
+  // valid_until 2026-12-20인 단위는 한국 날짜로 12월 21일이 되면 기한이 지난 것이다
+  const u = { type: 'rule' as const, status: 'active', reviewed_at: '2026-12-01', review_interval_days: 365, valid_until: '2026-12-20' };
+  assert.equal(isStale(u, t), true);
+  assert.equal(isStale(u, new Date('2026-12-20T14:00:00Z')), false, '한국 시각 12월 20일 23시에는 아직 유효하다');
+});
+
+test('validity는 기간이 있을 때만 시행 여부를 준다', () => {
+  assert.deepEqual(validity({}), {});
+  assert.deepEqual(validity({ valid_from: '2027-01-01' }, '2026-12-21'), { valid_from: '2027-01-01', in_effect: false });
+  assert.deepEqual(validity({ valid_until: '2026-12-31' }, '2026-12-21'), { valid_until: '2026-12-31', in_effect: true });
+  assert.deepEqual(validity({ valid_from: '2026-01-01', valid_until: '2026-12-20' }, '2026-12-21'), { valid_from: '2026-01-01', valid_until: '2026-12-20', in_effect: false });
+});
+
+test('개정 전·후 규정이 둘 다 현행이어도 검색 결과에서 지금 시행 중인 쪽을 가릴 수 있다', async () => {
+  const today = localDate();
+  const y = Number(today.slice(0, 4));
+  const mk = async (title: string, body: string, period: Record<string, string>) => {
+    const p = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'create', unit: { type: 'rule', owner: 'people-team', domain: 'hr', title, summary: body, body, ...period }, reason: '등록', sources: src } });
+    const d = await api(port, hr, `/proposals/${p.json.proposal_id}/decision`, { method: 'POST', body: { decision: 'approve', acknowledge_conflicts: true } });
+    assert.equal(d.status, 200, JSON.stringify(d.json));
+    return d.json.unit_id as string;
+  };
+  const oldId = await mk(`경조 휴가 일수(${y}년)`, '본인 결혼 경조 휴가는 5일이다.', { valid_until: `${y}-12-31` });
+  const newId = await mk(`경조 휴가 일수(${y + 1}년 개정)`, '본인 결혼 경조 휴가는 7일이다.', { valid_from: `${y + 1}-01-01` });
+  const plain = await mk('경조 휴가 신청 방법', '경조 휴가는 HR 포털에서 신청한다.', {});
+  const r = await api(port, hr, `/search?query=${encodeURIComponent('경조 휴가')}`);
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  const by = Object.fromEntries(r.json.results.map((x: any) => [x.id, x]));
+  assert.equal(by[oldId].in_effect, true);
+  assert.equal(by[oldId].valid_until, `${y}-12-31`);
+  assert.equal(by[newId].in_effect, false);
+  assert.equal(by[newId].valid_from, `${y + 1}-01-01`);
+  assert.equal('in_effect' in by[plain], false, '기간이 없는 단위에는 싣지 않는다');
+});
+
+test('유효 기간이 끝난 현행 단위는 재검토 대상 목록에 나온다', async () => {
+  const p = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'create', unit: { type: 'rule', owner: 'people-team', domain: 'hr', title: '2020년 재택근무 한시 규정', summary: '2020년에는 주 3일 재택근무를 허용했다.', body: '2020년에는 주 3일 재택근무를 허용했다.', valid_from: '2020-03-01', valid_until: '2020-12-31' }, reason: '등록', sources: src } });
+  const d = await api(port, hr, `/proposals/${p.json.proposal_id}/decision`, { method: 'POST', body: { decision: 'approve', acknowledge_conflicts: true } });
+  const id = d.json.unit_id;
+  const u = await api(port, hr, '/usage?days=30');
+  assert.equal(u.status, 200, JSON.stringify(u.json));
+  assert.ok(u.json.stale_units.some((x: any) => x.id === id), JSON.stringify(u.json.stale_units.map((x: any) => x.title)));
+});

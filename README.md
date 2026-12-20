@@ -115,6 +115,8 @@ docker compose --profile app up -d --build
 | `LORE_EMBED_URL`, `LORE_EMBED_MODEL` | `http://localhost:11434`, `bge-m3` | 임베딩 서버. `none`이면 키워드 검색만 |
 | `LORE_LLM_URL`, `LORE_LLM_MODEL` | (없음), `qwen4-35b-a3b-compact` | 모순 판정 LLM(OpenAI 호환 `/v1/chat/completions`). 비우면 제목·임베딩 유사도로만 중복·충돌 후보를 찾는다 |
 | `LORE_LLM_API_KEY`, `LORE_LLM_TIMEOUT_MS` | (없음), `60000` | LLM 서버가 키를 요구할 때의 키, 판정 호출 제한 시간 |
+| `LORE_TZ` | `Asia/Seoul` | 유효 기간, 재검토일, 오늘 날짜를 셀 시간대 |
+| `LORE_MAX_BODY_MB` | `24` | `/mcp`, `/api` 요청 본문 크기 제한. 넘으면 413 |
 | `LORE_MAX_PENDING_PER_USER` | `50` | 한 사용자가 검토 대기로 쌓을 수 있는 제안 수. 넘으면 `rate_limited` |
 | `LORE_DB_POOL` | `10` | DB 연결 풀 크기 |
 | `LORE_MIN_VECTOR_SIM` | `0.5` | 벡터 검색 결과로 인정할 최소 코사인 유사도 |
@@ -136,8 +138,8 @@ docker compose --profile app up -d --build
 | `domain add <경로> --owner <사용자·그룹> [--read g1,g2] [--desc 설명]` | 도메인 생성·수정. `--read`를 비우면 상위 권한 상속 |
 | `user set <이름> --groups g1,g2` | 개인 액세스 토큰 사용자의 권한 그룹 지정 |
 | `token issue --user <u> [--scopes read,propose]` / `token list` / `token revoke <id>` | 90일짜리 개인 액세스 토큰 |
-| `import <폴더> [--owner <기본 소유자>]` | frontmatter 마크다운과 스킬 폴더(SKILL.md) 가져오기. 같은 단위는 갱신한다. 파일의 `id`가 DB에 없으면 그 id로 만들어, 내보낸 폴더를 빈 DB로 옮겨도 대체(`superseded_by`)와 링크가 이어진다 |
-| `export <폴더>` | 단위마다 frontmatter 마크다운으로 내보내기(백업, 이식) |
+| `import <폴더> [--owner <기본 소유자>]` | frontmatter 마크다운과 스킬 폴더(SKILL.md) 가져오기. 같은 단위는 갱신한다. 파일의 `id`가 DB에 없으면 그 id로 만들어, 내보낸 폴더를 빈 DB로 옮겨도 대체(`superseded_by`)와 링크가 이어진다. `domain`이 없으면 폴더 위치를 도메인으로 쓴다. 읽을 수 없는 파일은 건너뛰고 문제로 알린다 |
+| `export <폴더>` | 단위마다 frontmatter 마크다운으로 내보내기(백업, 이식). 스킬은 `<도메인>/_skills/<이름>/`에 원래 파일 그대로 두고 단위 필드는 `.lore-unit.yaml`에 쓴다. 빈 폴더나 예전 내보내기 폴더(`.lore-export`가 있는 폴더)에만 쓰고, 예전 내보내기 폴더는 비운 뒤 다시 쓴다(`.git`은 남긴다) |
 | `eval <평가세트.json>` | 검색 품질 평가. 상위 5개 85%, 1위 60% 미만이면 실패 |
 | `judge-eval <평가세트.json>` | 모순 판정 LLM 품질 평가(`examples/judge-eval.json`). 정확도 85% 미만이거나 놓친 모순이 10%를 넘으면 실패 |
 | `reindex` / `jobs` | 임베딩 다시 만들기 / 대기 작업 실행 |

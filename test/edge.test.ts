@@ -255,9 +255,11 @@ describe('입력 검증', () => {
       const r = await api(port, engTok, '/proposals', { method: 'POST', body: input });
       assert.ok([400, 404].includes(r.status), `${name}: ${r.status}`);
       assert.ok(['invalid_argument', 'not_found'].includes(r.json.error.code), `${name}: ${r.json.error.code}`);
-      // MCP 경로에서도 반영되지 않고 오류로 끝난다(스키마 단계의 오류는 SDK가 문장으로 돌려준다)
+      // MCP 경로에서도 반영되지 않고, 스키마 단계에서 걸려도 같은 오류 형식으로 끝난다
       const m = await eng.callTool({ name: 'lore_propose', arguments: input });
       assert.equal(m.isError, true, name);
+      const err = JSON.parse((m.content as { text: string }[])[0]!.text).error;
+      assert.ok(['invalid_argument', 'not_found'].includes(err.code), `${name}: ${JSON.stringify(err)}`);
     }
     assert.equal((await api(port, engTok, '/proposals?status=pending')).json.filter((x: any) => x.unit?.title === '입력 검증용 규칙').length, 0, '거절된 제안은 저장되지 않는다');
   });

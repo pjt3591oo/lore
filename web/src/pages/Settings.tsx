@@ -5,7 +5,7 @@ import { CheckIcon, CopyIcon, InfoCircledIcon, Pencil1Icon } from '@radix-ui/rea
 import { api } from '../api';
 import { EmptyRow, ErrorBox, Field, Loadable, Muted, PageHeader, SectionTitle, fmtDate, useLoad } from '../ui';
 
-export function Settings({ me }: { me: { user: string; admin: boolean } }) {
+export function Settings({ me }: { me: { user: string; admin: boolean; can_propose?: boolean } }) {
   const cfg = useLoad(() => api('/config'), []);
   return (
     <>
@@ -189,7 +189,7 @@ function CopyButton({ text, label = '복사' }: { text: string; label?: string }
   );
 }
 
-function Tokens({ me }: { me: { user: string; admin: boolean } }) {
+function Tokens({ me }: { me: { user: string; admin: boolean; can_propose?: boolean } }) {
   const t = useLoad(() => api('/tokens'), []);
   const [label, setLabel] = useState('');
   const [propose, setPropose] = useState(false);
@@ -295,7 +295,7 @@ function Tokens({ me }: { me: { user: string; admin: boolean } }) {
           </Box>
           <Text as="label" size="2" mb="2">
             <Flex gap="2" align="center">
-              <Checkbox checked={propose} onCheckedChange={c => setPropose(c === true)} /> 제안 권한
+              <Checkbox checked={propose} disabled={me.can_propose === false} onCheckedChange={c => setPropose(c === true)} /> 제안 권한
             </Flex>
           </Text>
           <Button type="submit">발급 ({me.user})</Button>

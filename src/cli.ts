@@ -1,6 +1,6 @@
 // 관리 명령. `npm run lore -- <명령>`
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, existsSync } from 'node:fs';
-import { join, relative, dirname } from 'node:path';
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { join, relative, dirname, sep, basename } from 'node:path';
 import { parse as parseYaml, stringify as toYaml } from 'yaml';
 import { closeDb, db, migrate } from './db.js';
 import { issueToken, listTokens, revokeToken, upsertPrincipal, PAT_TTL_DAYS, type Scope } from './core/tokens.js';
@@ -11,7 +11,8 @@ import { drainJobs } from './core/jobs.js';
 import { enqueue } from './core/audit.js';
 import { judgeEnabled, judgeRelations, type JudgeUnit, type Relation } from './core/judge.js';
 import { config } from './config.js';
-import { stableJson } from './core/util.js';
+import { stableJson, localDate } from './core/util.js';
+import { ZodError } from 'zod/v4';
 import { EXTRA_FIELDS, type Principal, type Unit } from './core/types.js';
 
 const SYSTEM: Principal = { user: 'lore-system', groups: [], scopes: ['read', 'propose'], auth: 'system' };
@@ -53,8 +54,25 @@ function walk(dir: string): string[] {
 
 /** 줄바꿈을 LF로 통일해 읽는다(Windows에서 만든 파일도 같은 내용으로 저장되도록). */
 function readText(f: string): string {
-  return readFileSync(f, 'utf8').replace(/\r\n/g, '\n');
+  // 윈도 편집기가 붙이는 BOM과 CRLF를 걷어 낸다. BOM이 있으면 frontmatter를 찾지 못한다.
+  return readFileSync(f, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 }
+
+/** YAML이 날짜로 읽은 값을 YYYY-MM-DD 글자로 돌린다 */
+function normalizeDates(unit: Record<string, any>): Record<string, any> {
+  for (const k of ['reviewed_at', 'valid_from', 'valid_until', 'decided_at', 'occurred_at']) if (unit[k] instanceof Date) unit[k] = unit[k].toISOString().slice(0, 10);
+  for (const s of unit.sources ?? []) if (s.checked_at instanceof Date) s.checked_at = s.checked_at.toISOString().slice(0, 10);
+  return unit;
+}
+
+/** 스킬 단위의 나머지 필드(id, 제목, 상태 등)를 내보내는 파일 */
+const SKILL_SIDECAR = '.lore-unit.yaml';
+
+/** 내보내기 폴더 표시. 이 파일이 있는 폴더는 export가 비우고 다시 쓴다. */
+const EXPORT_MARKER = '.lore-export';
+/** 스킬 폴더를 두는 곳. 밑줄로 시작하는 이름은 도메인 경로로 쓸 수 없어 하위 도메인 폴더와 겹치지 않는다. */
+const SKILLS_DIR = '_skills';
+const DOMAIN_PATH = /^[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*$/;
 
 function splitFrontmatter(text: string): { fm: Record<string, any>; body: string } {
   const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
@@ -75,12 +93,12 @@ async function findExisting(unit: Record<string, any>): Promise<Unit | undefined
 
 async function importDir(dir: string, defaultOwner?: string) {
   const files = walk(dir);
-  const skillDirs = new Set(files.filter(f => f.endsWith('SKILL.md')).map(f => dirname(f)));
+  const skillDirs = new Set(files.filter(f => basename(f) === 'SKILL.md').map(f => dirname(f)));
   let created = 0;
   let updated = 0;
   let unchanged = 0;
   const problems: string[] = [];
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localDate();
 
   const similarNotes: string[] = [];
   /** 가리키는 단위(superseded_by, links)가 아직 안 들어와 미룬 파일. 나머지를 넣은 뒤 다시 시도한다. */
@@ -92,7 +110,9 @@ async function importDir(dir: string, defaultOwner?: string) {
       const existing = unit.id ? await getUnit(SYSTEM, unit.id) : await findExisting(unit);
       const { id: _id, version: _v, ...fields } = unit;
       if (existing) {
-        const same = Object.entries(fields).every(([k, v]) => v === undefined || stableJson(v) === stableJson((existing as any)[k]));
+        // 스킬 파일은 순서가 뜻이 없다(폴더를 읽는 순서는 운영체제마다 다르다)
+        const norm = (k: string, v: unknown) => (k === 'files' && Array.isArray(v) ? [...v].sort((a, b) => (a.path < b.path ? -1 : 1)) : v);
+        const same = Object.entries(fields).every(([k, v]) => v === undefined || stableJson(norm(k, v)) === stableJson(norm(k, (existing as any)[k])));
         if (same) {
           unchanged++;
           return;
@@ -109,44 +129,75 @@ async function importDir(dir: string, defaultOwner?: string) {
       if (r.checks.sensitive.length) problems.push(`${file}: 민감정보 패턴 ${r.checks.sensitive.map(s => s.pattern).join(', ')}`);
       existing ? updated++ : created++;
     } catch (e) {
-      const msg = (e as Error).message;
+      const msg = e instanceof ZodError ? e.issues.map(i => `${i.path.filter(x => x !== 'unit').join('.')}: ${i.message}`).join('; ') : (e as Error).message;
       if (/대상이 없다/.test(msg)) deferred.push({ unit, file, error: msg });
       else problems.push(`${file}: ${msg}`);
     }
   };
 
   for (const sd of skillDirs) {
-    const skillMd = readText(join(sd, 'SKILL.md'));
-    const { fm } = splitFrontmatter(skillMd);
+    let fm: Record<string, any>;
+    let side: Record<string, any> | undefined;
+    try {
+      fm = splitFrontmatter(readText(join(sd, 'SKILL.md'))).fm;
+      // 내보내기는 단위의 나머지 필드를 SKILL.md 옆 파일에 둔다(SKILL.md는 손대지 않아 그대로 되돌아온다)
+      if (existsSync(join(sd, SKILL_SIDECAR))) side = (parseYaml(readText(join(sd, SKILL_SIDECAR))) as Record<string, any>) ?? {};
+    } catch (e) {
+      problems.push(`${join(sd, 'SKILL.md')}: frontmatter를 읽을 수 없다: ${(e as Error).message.split('\n')[0]}`);
+      continue;
+    }
     const meta = (fm.metadata ?? {}) as Record<string, any>;
-    const files = walk(sd).map(f => ({ path: relative(sd, f).replace(/\\/g, '/'), content: readText(f) }));
-    await submit(
-      {
+    const files = walk(sd)
+      .filter(f => basename(f) !== SKILL_SIDECAR)
+      .map(f => ({ path: relative(sd, f).replace(/\\/g, '/'), content: readText(f) }));
+    const domain = side?.domain ?? meta.lore_domain;
+    const owner = side?.owner ?? meta.lore_owner ?? defaultOwner;
+    if (!domain || !owner) {
+      problems.push(`${join(sd, 'SKILL.md')}: ${!domain ? 'metadata.lore_domain' : 'metadata.lore_owner(또는 --owner)'}가 필요하다`);
+      continue;
+    }
+    const unit = side
+      ? { ...normalizeDates(side), type: 'skill', skill_name: fm.name, domain, owner, files }
+      : {
         id: meta.lore_id,
         type: 'skill',
         skill_name: fm.name,
         title: meta.lore_title ?? fm.name,
         summary: String(fm.description ?? '').slice(0, 200),
         body: String(fm.description ?? ''),
-        domain: meta.lore_domain ?? fail(`${sd}: SKILL.md metadata.lore_domain이 필요하다`),
-        owner: meta.lore_owner ?? defaultOwner ?? fail(`${sd}: metadata.lore_owner가 필요하다`),
+          domain,
+          owner,
         tags: typeof meta.lore_tags === 'string' ? meta.lore_tags.split(',').map((t: string) => t.trim()).filter(Boolean) : [],
         files
-      },
-      join(sd, 'SKILL.md')
-    );
+        };
+    await submit(unit, join(sd, 'SKILL.md'));
   }
-  for (const f of files.filter(f => f.endsWith('.md') && ![...skillDirs].some(sd => f.startsWith(sd)))) {
-    const { fm, body } = splitFrontmatter(readText(f));
+  for (const f of files.filter(f => f.endsWith('.md') && ![...skillDirs].some(sd => f.startsWith(sd + sep)))) {
+    let fm: Record<string, any>, body: string;
+    try {
+      ({ fm, body } = splitFrontmatter(readText(f)));
+    } catch (e) {
+      problems.push(`${f}: frontmatter를 읽을 수 없다: ${(e as Error).message.split('\n')[0]}`);
+      continue;
+    }
     if (!fm.type) {
       problems.push(`${f}: frontmatter에 type이 없어 건너뜀`);
       continue;
     }
-    const unit: Record<string, any> = { ...fm, body: fm.type === 'prompt' && !fm.body ? body : body };
+    const unit: Record<string, any> = { ...fm, body };
+    // 사람이 쓴 YAML은 제목 2026이나 태그 yes를 숫자·불리언으로 읽는다. 글자 필드는 글자로 돌린다.
+    for (const k of ['title', 'summary', 'owner', 'domain', 'decided_by', 'rationale', 'outcome', 'template'])
+      if (typeof unit[k] === 'number' || typeof unit[k] === 'boolean') unit[k] = String(unit[k]);
+    for (const k of ['tags', 'aliases', 'preconditions', 'steps', 'exceptions', 'alternatives', 'applies_to'])
+      if (Array.isArray(unit[k])) unit[k] = unit[k].map((x: unknown) => (typeof x === 'number' || typeof x === 'boolean' ? String(x) : x));
+    // domain이 없으면 가져오는 폴더 안의 위치를 도메인으로 쓴다(hr/leave/a.md → hr/leave)
+    if (unit.domain === undefined) {
+      const rel = relative(dir, dirname(f)).split(sep).join('/');
+      if (DOMAIN_PATH.test(rel)) unit.domain = rel;
+    }
     if (unit.type === 'prompt' && !unit.template) unit.template = body;
     unit.owner ??= defaultOwner;
-    for (const k of ['reviewed_at', 'valid_from', 'valid_until', 'decided_at', 'occurred_at']) if (unit[k] instanceof Date) unit[k] = unit[k].toISOString().slice(0, 10);
-    for (const s of unit.sources ?? []) if (s.checked_at instanceof Date) s.checked_at = s.checked_at.toISOString().slice(0, 10);
+    normalizeDates(unit);
     await submit(unit, f);
   }
   // 미룬 파일은 더 들어가는 것이 없을 때까지 다시 시도한다
@@ -167,34 +218,47 @@ async function importDir(dir: string, defaultOwner?: string) {
   }
 }
 
+function unitFrontmatter(u: Unit): Record<string, unknown> {
+  const fm: Record<string, unknown> = {
+    id: u.id, type: u.type, title: u.title, summary: u.summary, domain: u.domain, tags: u.tags, status: u.status,
+    superseded_by: u.superseded_by ?? undefined, sources: u.sources, owner: u.owner, valid_from: u.valid_from ?? undefined,
+    valid_until: u.valid_until ?? undefined, reviewed_at: u.reviewed_at, review_interval_days: u.review_interval_days ?? undefined,
+    links: u.links.length ? u.links : undefined, version: u.version
+  };
+  for (const k of EXTRA_FIELDS[u.type]) if ((u as any)[k] !== undefined) fm[k] = (u as any)[k];
+  for (const k of Object.keys(fm)) if (fm[k] === undefined) delete fm[k];
+  delete fm.files;
+  delete fm.skill_name;
+  return fm;
+}
+
 async function exportDir(dir: string) {
+  // 예전 내보내기가 남긴 파일이 섞이면(옮긴 단위의 옛 위치 등) 다시 가져올 때 단위가 엉뚱한 도메인으로 돌아간다.
+  // 그래서 비어 있는 폴더나 예전 내보내기 폴더에만 쓰고, 예전 내보내기 폴더는 비운 뒤 쓴다(.git은 남긴다).
+  if (existsSync(dir)) {
+    const entries = readdirSync(dir);
+    if (entries.length && !entries.includes(EXPORT_MARKER)) fail(`${dir}: 비어 있지 않은 폴더다. 빈 폴더나 예전 내보내기 폴더를 지정한다.`);
+    for (const e of entries) if (e !== '.git') rmSync(join(dir, e), { recursive: true, force: true });
+  }
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, EXPORT_MARKER), 'lore export가 만든 폴더다. 다시 내보내면 이 폴더의 내용을 지우고 새로 쓴다.\n', 'utf8');
   const rows = (await db().query(`SELECT id FROM units WHERE status <> 'draft' ORDER BY domain, id`)).rows;
   for (const { id } of rows) {
     const u = (await getUnit(SYSTEM, id)) as Unit;
     const target = join(dir, ...u.domain.split('/'));
     mkdirSync(target, { recursive: true });
     if (u.type === 'skill') {
-      const sd = join(target, u.skill_name!);
+      const sd = join(target, SKILLS_DIR, u.skill_name!);
       for (const f of u.files ?? []) {
         mkdirSync(dirname(join(sd, f.path)), { recursive: true });
-        let content = f.content;
-        if (f.path === 'SKILL.md') {
-          const { fm, body } = splitFrontmatter(content);
-          fm.metadata = { ...(fm.metadata ?? {}), lore_id: u.id, lore_domain: u.domain, lore_owner: u.owner, lore_title: u.title, lore_tags: u.tags.join(',') };
-          content = `---\n${toYaml(fm).trim()}\n---\n\n${body}\n`;
-        }
-        writeFileSync(join(sd, f.path), content, 'utf8');
+        writeFileSync(join(sd, f.path), f.content, 'utf8');
       }
+      const side: Record<string, unknown> = { ...unitFrontmatter(u), body: u.body };
+      delete side.type;
+      writeFileSync(join(sd, SKILL_SIDECAR), toYaml(side), 'utf8');
       continue;
     }
-    const fm: Record<string, unknown> = {
-      id: u.id, type: u.type, title: u.title, summary: u.summary, domain: u.domain, tags: u.tags, status: u.status,
-      superseded_by: u.superseded_by ?? undefined, sources: u.sources, owner: u.owner, valid_from: u.valid_from ?? undefined,
-      valid_until: u.valid_until ?? undefined, reviewed_at: u.reviewed_at, review_interval_days: u.review_interval_days ?? undefined,
-      links: u.links.length ? u.links : undefined, version: u.version
-    };
-    for (const k of EXTRA_FIELDS[u.type]) if ((u as any)[k] !== undefined) fm[k] = (u as any)[k];
-    for (const k of Object.keys(fm)) if (fm[k] === undefined) delete fm[k];
+    const fm = unitFrontmatter(u);
     writeFileSync(join(target, `${u.id}.md`), `---\n${toYaml(fm).trim()}\n---\n\n${u.body}\n`, 'utf8');
   }
   console.log(`내보내기: ${rows.length}개 → ${dir}`);
@@ -247,7 +311,13 @@ interface JudgeCase {
 /** 모순 판정 평가. 모순을 놓치는 것(모순인데 related·unrelated)이 가장 위험하므로 따로 센다. */
 export async function runJudgeEval(cases: JudgeCase[]) {
   let pairs = 0, correct = 0, contradictions = 0, missed = 0, falseAlarms = 0, unanswered = 0;
-  const misses: { case: string; id: string; expected: Relation[]; got: string; reason: string }[] = [];
+  const misses: {
+    case: string;
+    id: string;
+    expected: Relation[];
+    got: string;
+    reason: string;
+  }[] = [];
   const t0 = Date.now();
   for (const c of cases) {
     const r = (await judgeRelations(c.candidate, c.existing)) ?? [];
@@ -287,6 +357,9 @@ async function main(argv: string[]) {
       if (sub === 'add') {
         const path = rest[0] ?? fail('경로가 필요하다');
         const owner = flag(rest, 'owner') ?? fail('--owner가 필요하다');
+        if (!DOMAIN_PATH.test(path)) fail(`도메인 경로는 소문자, 숫자, -, _를 /로 이은 형식이다: ${path}`);
+        const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : null;
+        if (parent && !(await db().query('SELECT 1 FROM domains WHERE path = $1', [parent])).rows[0]) fail(`상위 도메인이 없다: ${parent}`);
         await db().query(
           `INSERT INTO domains (path, owner, read_groups, description) VALUES ($1,$2,$3,$4)
            ON CONFLICT (path) DO UPDATE SET owner = excluded.owner, read_groups = excluded.read_groups, description = excluded.description`,

@@ -10,7 +10,7 @@ import { FieldDiff } from './UnitDetail';
 const RELATION_LABEL: Record<string, string> = { duplicate: '같은 대상', contradicts: '모순', related: '관련(모순 없음)', unrelated: '무관' };
 const STATUSES = ['pending', 'approved', 'auto_approved', 'rejected', 'all'];
 
-export function ReviewQueue() {
+export function ReviewQueue({ canPropose = true }: { canPropose?: boolean }) {
   const [sp, setSp] = useSearchParams();
   const status = sp.get('status') ?? 'pending';
   const list = useLoad(() => api('/proposals' + (status === 'all' ? '' : `?status=${status}`)), [status]);
@@ -20,6 +20,7 @@ export function ReviewQueue() {
         title="검토 큐"
         description="에이전트와 사람이 낸 제안이 자동 검사를 거쳐 여기에 쌓인다. 도메인 소유자가 승인하면 새 버전이 된다."
         actions={
+          canPropose && (
           <Dialog.Root>
             <Dialog.Trigger>
               <Button>
@@ -34,6 +35,7 @@ export function ReviewQueue() {
               <ProposeForm />
             </Dialog.Content>
           </Dialog.Root>
+          )
         }
       />
       <SegmentedControl.Root value={status} onValueChange={v => setSp({ status: v })} mb="4">

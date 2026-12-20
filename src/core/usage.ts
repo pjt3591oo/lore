@@ -4,6 +4,15 @@ import { isAdmin, readableDomains } from './access.js';
 import { isStale } from './units.js';
 import type { Principal } from './types.js';
 
+/** 사용 로그에 남길 인자. 긴 문자열은 잘라 로그 표가 부풀지 않게 한다. */
+function capArgs(v: unknown, depth = 0): unknown {
+  if (typeof v === 'string') return v.length > 500 ? v.slice(0, 500) + '…' : v;
+  if (depth > 3) return '…';
+  if (Array.isArray(v)) return v.slice(0, 20).map(x => capArgs(x, depth + 1));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).slice(0, 20).map(([k, x]) => [k, capArgs(x, depth + 1)]));
+  return v;
+}
+
 export async function logToolCall(e: {
   user: string | null;
   client: string | null;
@@ -16,11 +25,16 @@ export async function logToolCall(e: {
 }): Promise<void> {
   await db().query(
     `INSERT INTO tool_calls (user_name, client, tool, args, result_count, unit_ids, error_code, duration_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-    [e.user, e.client, e.tool, e.args, e.result_count, e.unit_ids, e.error_code, e.duration_ms]
+    [e.user, e.client?.slice(0, 200) ?? null, e.tool, capArgs(e.args), e.result_count, e.unit_ids, e.error_code, e.duration_ms]
   );
 }
 
 export async function logConnection(e: Record<string, unknown>): Promise<void> {
+  // 인증 전 요청도 남기므로 값의 크기를 제한한다
+  const small = (v: unknown, n = 2000) => (v == null ? null : JSON.stringify(v).length > n ? { truncated: true } : v);
+  const str = (v: unknown, n = 300) => (typeof v === 'string' ? v.slice(0, n) : null);
+  e = { ...e, user_agent: str(e.user_agent), header_protocol_version: str(e.header_protocol_version, 50), rpc_method: str(e.rpc_method, 100), protocol_version: str(e.protocol_version, 50),
+    client_info: small(e.client_info), client_capabilities: small(e.client_capabilities, 8000), extensions: Array.isArray(e.extensions) ? e.extensions.slice(0, 20).map(x => String(x).slice(0, 100)) : [] };
   await db().query(
     `INSERT INTO connections (user_name, token_id, auth_kind, http_method, status, user_agent, header_protocol_version, rpc_method,
         protocol_version, client_info, client_capabilities, extensions)
@@ -48,7 +62,7 @@ export async function usageSummary(p: Principal, days = 30) {
     q(`SELECT u.id, u.title, u.domain, count(*)::int reads FROM tool_calls t, unnest(t.unit_ids) uid JOIN units u ON u.id = uid
          WHERE t.tool = 'lore_read' AND t.at > now() - ($1 || ' days')::interval AND u.domain = ANY($2)
          GROUP BY u.id, u.title, u.domain ORDER BY reads DESC LIMIT 20`, [String(days), readable]),
-    q(`SELECT id, type, title, domain, owner, status, reviewed_at, review_interval_days FROM units WHERE status = 'active' AND domain = ANY($1)`, [readable]),
+    q(`SELECT id, type, title, domain, owner, status, reviewed_at, review_interval_days, valid_until FROM units WHERE status = 'active' AND domain = ANY($1)`, [readable]),
     q(`SELECT at, user_name, client, tool, args, result_count, error_code, duration_ms FROM tool_calls WHERE ($1::text IS NULL OR user_name = $1) ORDER BY at DESC LIMIT 100`, [who]),
     q(`SELECT coalesce(args->>'name','') AS name, tool, coalesce(client,'(unknown)') client, count(*)::int n
          FROM tool_calls WHERE tool IN ('lore_skill_get','lore_prompt_get','skills/get','prompts/get') AND at > now() - ($1 || ' days')::interval

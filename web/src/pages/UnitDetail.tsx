@@ -170,7 +170,7 @@ export function UnitDetail() {
                             </DataList.Value>
                           </DataList.Item>
                           <DataList.Item>
-                            <DataList.Label>마지막 반영</DataList.Label>
+                            <DataList.Label>마지막 수정</DataList.Label>
                             <DataList.Value>
                               {actorText(u.updated_by)} · {fmtDate(u.updated_at)}
                             </DataList.Value>
@@ -281,9 +281,11 @@ function History({ state }: { state: any }) {
                     <Table.Cell className="nowrap">{fmtDate(v.created_at)}</Table.Cell>
                     <Table.Cell>{actorText(v.proposed_by)}</Table.Cell>
                     <Table.Cell>{actorText(v.reviewed_by)}</Table.Cell>
-                    <Table.Cell>{v.proposal_id ? <RLink to={`/review/${v.proposal_id}`}>{v.reason}</RLink> : v.reason}</Table.Cell>
                     <Table.Cell>
-                      {i < vs.length - 1 && (
+                      {v.redacted ? <Muted>읽을 수 없는 도메인에 있던 버전이다</Muted> : v.proposal_id ? <RLink to={`/review/${v.proposal_id}`}>{v.reason}</RLink> : v.reason}
+                    </Table.Cell>
+                    <Table.Cell>
+                      {i < vs.length - 1 && !v.redacted && !vs[i + 1].redacted && (
                         <Button size="1" variant={sel === i ? 'solid' : 'soft'} onClick={() => setSel(sel === i ? null : i)}>
                           이전과 비교
                         </Button>
@@ -401,6 +403,35 @@ function EditForm({ unit, onDone }: { unit: any; onDone: () => void }) {
           {res?.status === 'pending' && (
             <Notice>
               {ACTION_LABEL.update} 제안이 검토 큐에 올라갔다. <RLink to={`/review/${res.proposal_id}`}>제안 보기</RLink>
+              {res.held_by?.length > 0 && (
+                <>
+                  <br />
+                  검사에 걸린 점이 있어 바로 반영하지 않았다. 고친 뒤 다시 내거나, 검토 화면에서 확인하고 승인한다.
+                  <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                    {res.held_by.map((h: string) => (
+                      <li key={h}>{h}</li>
+                    ))}
+                  </ul>
+                  <Flex justify="end" mt="2">
+                    <Button
+                      size="1"
+                      variant="soft"
+                      onClick={async () => {
+                        setErr(null);
+                        try {
+                          await api(`/proposals/${res.proposal_id}/decision`, { method: 'POST', body: { decision: 'approve', note: '뷰 페이지에서 소유자가 검사 결과를 확인하고 반영' } });
+                          setRes(null);
+                          onDone();
+                        } catch (x) {
+                          setErr(x as Error);
+                        }
+                      }}
+                    >
+                      확인했다, 그대로 반영
+                    </Button>
+                  </Flex>
+                </>
+              )}
             </Notice>
           )}
           {err && <ErrorBox error={err} />}

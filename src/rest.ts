@@ -13,6 +13,7 @@ import { issueToken, listTokens, revokeToken, upsertPrincipal } from './core/tok
 import { actorOf, audit } from './core/audit.js';
 import { proposeInputSchema, unitPatchSchema } from './core/schema.js';
 import { LoreError, UNIT_TYPES, type Principal } from './core/types.js';
+import type { Checks } from './core/proposals.js';
 
 type Env = { Variables: { principal: Principal } };
 
@@ -54,7 +55,7 @@ export function restApi(): Hono<Env> {
     if (!isAdmin(p)) throw new LoreError('forbidden', '관리자만 할 수 있다.', '');
   };
 
-  api.get('/me', c => c.json({ ...P(c), admin: isAdmin(P(c)) }));
+  api.get('/me', c => c.json({ ...P(c), admin: isAdmin(P(c)), can_propose: P(c).scopes.includes('propose') }));
 
   // ── 탐색 ──
   api.get('/catalog', async c => {
@@ -89,7 +90,7 @@ export function restApi(): Hono<Env> {
       )
     ).rows;
     const domains = await loadDomains();
-    return c.json({ ...r.units[0], reads, can_edit: ownsDomain(P(c), domains, r.units[0]!.unit.domain) });
+    return c.json({ ...r.units[0], reads, can_edit: P(c).scopes.includes('propose') && ownsDomain(P(c), domains, r.units[0]!.unit.domain) });
   });
 
   api.get('/units/:id/history', async c => {
@@ -113,13 +114,30 @@ export function restApi(): Hono<Env> {
       sources: body.sources?.length ? body.sources : cur.sources
     });
     const domains = await loadDomains();
-    // 다른 도메인으로 옮기는 수정은 옮길 도메인의 소유자이기도 해야 바로 반영한다
-    if (r.status === 'pending' && ownsDomain(p, domains, cur.domain) && ownsDomain(p, domains, body.unit.domain ?? cur.domain) && !r.checks.security_review_required) {
-      const d = await decide(p, r.proposal_id, { decision: 'approve', note: '뷰 페이지에서 소유자가 직접 수정' });
-      return c.json({ ...r, status: d.status, result_version: d.result_version });
+    // 소유자가 고쳐도 검사에 걸린 것이 있으면(요약과 본문 불일치, 다른 단위와의 모순·중복, 민감정보, 스크립트 변경)
+    // 바로 반영하지 않고 검토 큐에 둔다. 걸린 내용은 응답의 held_by로 알려 화면에서 보여 준다.
+    // 다른 도메인으로 옮기는 수정은 옮길 도메인의 소유자이기도 해야 바로 반영한다.
+    const held = r.status === 'pending' ? holdReasons(r.checks) : [];
+    if (r.status === 'pending' && ownsDomain(p, domains, cur.domain) && ownsDomain(p, domains, body.unit.domain ?? cur.domain)) {
+      if (held.length === 0) {
+        const d = await decide(p, r.proposal_id, { decision: 'approve', note: '뷰 페이지에서 소유자가 직접 수정' });
+        return c.json({ ...r, status: d.status, result_version: d.result_version });
+      }
     }
-    return c.json(r);
+    return c.json({ ...r, held_by: held });
   });
+
+  /** 소유자 직접 수정을 바로 반영하지 않고 검토 큐에 두는 이유 */
+  function holdReasons(ch: Checks): string[] {
+    const out: string[] = [];
+    if (ch.security_review_required) out.push('스크립트가 바뀌어 보안 검토가 필요하다.');
+    if (ch.sensitive.length) out.push(`민감정보로 보이는 값이 있다: ${ch.sensitive.map(x => x.pattern).join(', ')}`);
+    // 모순·중복 후보는 LLM이 판정했을 때만 붙잡는다. 판정 없이 유사도만으로 고른 후보는 오탐이 많아 직접 수정을 막기엔 거칠다.
+    if (ch.judged_by && ch.conflicts.length) out.push(`모순될 수 있는 단위가 있다: ${ch.conflicts.join(', ')}`);
+    if (ch.judged_by && ch.duplicates.length) out.push(`같은 내용으로 보이는 단위가 있다: ${ch.duplicates.join(', ')}`);
+    out.push(...ch.warnings);
+    return out;
+  }
 
   // ── 검토 큐 ──
   api.get('/proposals', async c => c.json(await listProposals(P(c), { status: c.req.query('status') || undefined })));
@@ -266,6 +284,11 @@ export function restApi(): Hono<Env> {
   api.get('/audit', async c => {
     requireAdmin(P(c));
     return c.json((await db().query('SELECT * FROM audit_log ORDER BY id DESC LIMIT 200')).rows);
+  });
+
+  // 없는 API 경로가 뷰 페이지(HTML 200)로 떨어지지 않게 한다
+  api.all('*', () => {
+    throw new LoreError('not_found', '없는 API 경로다.', 'docs/design.md의 REST API 목록을 확인한다.');
   });
 
   return api;

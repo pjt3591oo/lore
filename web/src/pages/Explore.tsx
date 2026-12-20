@@ -203,6 +203,11 @@ function UnitList({ units }: { units: any[] }) {
               </Text>
               {u.status && <StatusBadge status={u.status} stale={u.stale} />}
               {!u.status && u.stale && <StatusBadge status="active" stale />}
+              {u.in_effect === false && (
+                <Badge color="amber" variant="soft" title={`유효 기간 ${u.valid_from ?? ''} ~ ${u.valid_until ?? ''}`}>
+                  {u.stale && u.valid_until ? `${u.valid_until}까지였음` : `${u.valid_from}부터 시행`}
+                </Badge>
+              )}
             </Flex>
             <Text size="2" color="gray">
               {u.summary}

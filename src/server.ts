@@ -2,8 +2,9 @@
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
+import { bodyLimit } from 'hono/body-limit';
 import { createMcpHandler, type AuthInfo } from '@modelcontextprotocol/server';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { config, SERVER_NAME, SERVER_VERSION } from './config.js';
 import { createLoreServer } from './mcp.js';
@@ -67,6 +68,15 @@ export function buildApp(): Hono {
 
   app.get('/healthz', c => c.json({ ok: true, name: SERVER_NAME, version: SERVER_VERSION }));
 
+  // 요청 본문 크기 제한. 가장 큰 정상 요청은 스킬 폴더(파일 합계 16 MiB)이고 JSON 이스케이프를 감안해 여유를 둔다.
+  // /mcp는 인증 전에 본문을 읽어 연결 기록을 남기므로, 제한이 없으면 익명 요청 하나로 메모리를 채울 수 있다.
+  const limit = bodyLimit({
+    maxSize: Number(process.env.LORE_MAX_BODY_MB ?? 24) * 1024 * 1024,
+    onError: c => c.json({ error: { code: 'invalid_argument', message: '요청 본문이 너무 크다.', hint: '' } }, 413)
+  });
+  app.use('/mcp', limit);
+  app.use('/api/*', limit);
+
   const prm = (c: any) => c.json(protectedResourceMetadata());
   app.get('/.well-known/oauth-protected-resource', prm);
   app.get('/.well-known/oauth-protected-resource/mcp', prm);
@@ -106,8 +116,16 @@ export function buildApp(): Hono {
   const webDir = join(process.cwd(), 'web', 'dist');
   if (existsSync(webDir)) {
     app.use('/assets/*', serveStatic({ root: './web/dist' }));
-    const index = readFileSync(join(webDir, 'index.html'), 'utf8');
-    app.get('*', c => c.html(index));
+    // 없는 자산 파일에 index.html을 주면 브라우저가 MIME 오류로 빈 화면을 띄운다. 404로 끝낸다.
+    app.get('/assets/*', c => c.text('not found', 404));
+    // index.html은 빌드할 때마다 자산 파일 이름이 바뀐다. 서버를 다시 띄우지 않고 다시 빌드해도 맞도록 파일이 바뀌면 다시 읽는다.
+    const indexPath = join(webDir, 'index.html');
+    let index = { mtime: 0, html: '' };
+    app.get('*', c => {
+      const mtime = statSync(indexPath).mtimeMs;
+      if (mtime !== index.mtime) index = { mtime, html: readFileSync(indexPath, 'utf8') };
+      return c.html(index.html, 200, { 'cache-control': 'no-cache' });
+    });
   }
   return app;
 }

@@ -243,7 +243,11 @@ describe('2단계: 쓰기와 검토', () => {
     assert.match(fin, /dave/);
     const daveTok = issue(env, 'dave', 'read,propose');
     const e = await api(port, daveTok, `/units/${id}/edit`, { method: 'POST', body: { unit: { body: '매월 영업일 7일차에 마감하고 10일차에 보고한다. 마감 후 수정은 재무팀장 승인.' }, reason: '문장 정리', base_version: 1 } });
-    assert.equal(e.json.status, 'approved');
+    // 본문만 바꿔 요약과 어긋날 수 있으니 바로 반영하지 않고 검토 큐에 둔다. 소유자가 확인하고 승인한다.
+    assert.equal(e.json.status, 'pending');
+    assert.ok(e.json.held_by.some((x: string) => x.includes('summary')));
+    const a = await api(port, daveTok, `/proposals/${e.json.proposal_id}/decision`, { method: 'POST', body: { decision: 'approve', note: '요약은 그대로 맞다' } });
+    assert.equal(a.json.status, 'approved');
     const h = await api(port, daveTok, `/units/${id}/history`);
     assert.equal(h.json.versions[0].version, 2);
     assert.equal(h.json.versions[0].proposed_by.kind, 'human');
@@ -311,9 +315,9 @@ describe('3단계: 스킬과 프롬프트', () => {
     const { join } = await import('node:path');
     const dir = mkdtempSync(join(tmpdir(), 'lore-export-'));
     assert.match(cli(env, 'export', dir), /내보내기: \d+개/);
-    assert.ok(readdirSync(join(dir, 'engineering', 'release-notes')).includes('SKILL.md'));
+    assert.ok(readdirSync(join(dir, 'engineering', '_skills', 'release-notes')).includes('SKILL.md'));
     const out = cli(env, 'import', dir);
-    assert.match(out, /신규 0, 수정 \d+, 변경 없음 \d+, 문제 0/);
+    assert.match(out, /신규 0, 수정 0, 변경 없음 \d+, 문제 0/);
     const again = cli(env, 'import', 'examples/knowledge'); // id 없는 원본도 같은 단위를 찾아 갱신한다
     assert.match(again, /신규 0/);
   });

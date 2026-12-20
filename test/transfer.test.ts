@@ -1,0 +1,127 @@
+// 가져오기·내보내기: 폴더 구조가 겹치거나 파일 형식이 조금 달라도 지식이 사라지거나 섞이지 않아야 한다.
+import { test, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, mkdirSync, readdirSync, existsSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import pg from 'pg';
+import { TEST_DB, baseEnv, cli, resetDb } from './helpers.js';
+
+const env = baseEnv(19998, { LORE_LLM_URL: '' });
+const run = (...a: string[]) => {
+  try {
+    return cli(env, ...a).trim();
+  } catch (e: any) {
+    return 'ERR ' + String(e.stderr || e.message);
+  }
+};
+async function sql(q: string, params: unknown[] = []) {
+  const c = new pg.Client({ connectionString: TEST_DB });
+  await c.connect();
+  try {
+    return (await c.query(q, params)).rows;
+  } finally {
+    await c.end();
+  }
+}
+const snapshot = () => sql(`SELECT id, type, title, summary, status, domain, extra, body, tags, sources, links, superseded_by FROM units ORDER BY id`);
+function setup() {
+  run('migrate');
+  run('domain', 'add', 'engineering', '--owner', 'platform-team');
+  run('domain', 'add', 'engineering/release-notes', '--owner', 'platform-team');
+  run('domain', 'add', 'hr', '--owner', 'people-team');
+  run('domain', 'add', 'hr/leave', '--owner', 'people-team');
+  for (const [d, o] of [['it', 'it-ops'], ['finance', 'finance-team'], ['finance/closing', 'finance-team'], ['security', 'security-team']]) run('domain', 'add', d!, '--owner', o!);
+}
+const tmp = (p: string) => mkdtempSync(join(tmpdir(), p));
+
+before(async () => {
+  await resetDb();
+  setup();
+  assert.match(run('import', 'examples/knowledge'), /문제 0/);
+});
+
+test('하위 도메인 이름이 스킬 이름과 같아도 내보내고 다시 가져오면 그대로다', async () => {
+  const d = tmp('lore-sub-');
+  mkdirSync(join(d, 'engineering', 'release-notes'), { recursive: true });
+  writeFileSync(join(d, 'engineering', 'release-notes', 'v1.md'), '---\ntype: fact\ntitle: 1.0 릴리스 날짜\nsummary: 1.0은 3월에 나왔다.\ndomain: engineering/release-notes\nowner: platform-team\n---\n\n1.0은 3월에 나왔다.\n');
+  assert.match(run('import', d), /신규 1, .*문제 0/);
+  const before = await snapshot();
+  const ex = tmp('lore-ex-');
+  run('export', ex);
+  assert.ok(existsSync(join(ex, 'engineering', '_skills', 'release-notes', 'SKILL.md')));
+  // SKILL.md는 저장된 그대로 내보낸다
+  const [sk] = await sql(`SELECT extra FROM units WHERE type = 'skill'`);
+  assert.equal(readFileSync(join(ex, 'engineering', '_skills', 'release-notes', 'SKILL.md'), 'utf8'), sk.extra.files.find((f: any) => f.path === 'SKILL.md').content);
+
+  // 같은 DB에 다시 가져오면 바뀌는 것이 없다(스킬 파일 순서가 달라도)
+  assert.match(run('import', ex), new RegExp(`신규 0, 수정 0, 변경 없음 ${before.length}, 문제 0`));
+  await resetDb();
+  setup();
+  assert.match(run('import', ex), new RegExp(`신규 ${before.length}, 수정 0, 변경 없음 0, 문제 0`));
+  assert.deepEqual(await snapshot(), before);
+});
+
+test('폐기된 스킬은 내보내고 다시 가져와도 폐기된 채로 남는다', async () => {
+  const [sk] = await sql(`SELECT id FROM units WHERE type = 'skill'`);
+  await sql(`UPDATE units SET status = 'deprecated', summary = '설명과 다른 요약이다.' WHERE id = $1`, [sk.id]);
+  const ex = tmp('lore-dep-');
+  run('export', ex);
+  const before = await snapshot();
+  await resetDb();
+  setup();
+  assert.match(run('import', ex), /문제 0/);
+  const after = await snapshot();
+  assert.deepEqual(after, before);
+  assert.equal(after.find(u => u.id === sk.id).status, 'deprecated');
+});
+
+test('BOM, CRLF, 숫자로 읽히는 제목, domain 없는 파일을 가져오고 깨진 파일만 건너뛴다', async () => {
+  const d = tmp('lore-fmt-');
+  mkdirSync(join(d, 'hr', 'leave'), { recursive: true });
+  const fm = (title: string, extra = '') => `---\ntype: fact\ntitle: ${title}\nsummary: ${title} 요약이다.\nowner: people-team\n${extra}---\n\n${title} 본문이다.\n`;
+  writeFileSync(join(d, 'hr', 'bom.md'), '\ufeff' + fm('BOM 문서', 'domain: hr\n'));
+  writeFileSync(join(d, 'hr', 'crlf.md'), fm('CRLF 문서', 'domain: hr\n').replace(/\n/g, '\r\n'));
+  writeFileSync(join(d, 'hr', 'num.md'), fm('2026', 'domain: hr\ntags: [1, yes]\n'));
+  writeFileSync(join(d, 'hr', 'leave', 'nodomain.md'), fm('도메인 없는 문서'));
+  writeFileSync(join(d, 'hr', 'broken.md'), '---\ntype: fact\ntitle: [깨진\n---\n\n본문\n');
+  const out = run('import', d);
+  assert.match(out, /신규 4, 수정 0, 변경 없음 0, 문제 1/, out);
+  assert.match(out, /broken\.md: frontmatter를 읽을 수 없다/);
+  const rows = (await sql(`SELECT title, domain, body, tags FROM units WHERE title IN ('BOM 문서', 'CRLF 문서', '2026', '도메인 없는 문서')`)).sort((a, b) => (a.title < b.title ? -1 : 1));
+  assert.deepEqual(
+    rows.map(r => [r.title, r.domain, r.body]),
+    [
+      ['2026', 'hr', '2026 본문이다.'],
+      ['BOM 문서', 'hr', 'BOM 문서 본문이다.'],
+      ['CRLF 문서', 'hr', 'CRLF 문서 본문이다.'],
+      ['도메인 없는 문서', 'hr/leave', '도메인 없는 문서 본문이다.']
+    ]
+  );
+  assert.deepEqual(rows[0].tags, ['1', 'yes']);
+});
+
+test('내보내기는 빈 폴더나 예전 내보내기 폴더에만 쓰고, 예전 파일을 남기지 않는다', async () => {
+  const mine = tmp('lore-mine-');
+  writeFileSync(join(mine, 'notes.txt'), '내 메모');
+  assert.match(run('export', mine), /비어 있지 않은 폴더/);
+  assert.ok(existsSync(join(mine, 'notes.txt')), '다른 파일은 건드리지 않는다');
+
+  const ex = tmp('lore-again-');
+  run('export', ex);
+  mkdirSync(join(ex, '.git'));
+  // 단위를 다른 도메인으로 옮긴 뒤 같은 폴더에 다시 내보낸다
+  const [u] = await sql(`SELECT id FROM units WHERE title = 'BOM 문서'`);
+  await sql(`UPDATE units SET domain = 'hr/leave' WHERE id = $1`, [u.id]);
+  run('export', ex);
+  assert.equal(existsSync(join(ex, 'hr', `${u.id}.md`)), false, '옛 위치의 파일이 남지 않는다');
+  assert.ok(existsSync(join(ex, 'hr', 'leave', `${u.id}.md`)));
+  assert.ok(existsSync(join(ex, '.git')), '.git은 남긴다');
+});
+
+test('CLI의 도메인 추가는 경로 형식과 상위 도메인을 확인한다', async () => {
+  assert.match(run('domain', 'add', 'Bad Path', '--owner', 'a'), /도메인 경로는/);
+  assert.match(run('domain', 'add', 'ghost/child', '--owner', 'a'), /상위 도메인이 없다: ghost/);
+  assert.equal((await sql(`SELECT count(*)::int n FROM domains WHERE path IN ('ghost/child', 'Bad Path')`))[0].n, 0);
+  assert.equal(readdirSync('.').includes('Bad Path'), false);
+});

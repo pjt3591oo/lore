@@ -36,7 +36,11 @@ export const linkSchema = z.object({ rel: z.enum(LINK_RELS), target_id: z.string
 export const skillFileSchema = z.object({ path: z.string().min(1), content: z.string() });
 
 export const promptArgSchema = z.object({
-  name: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/),
+  name: z
+    .string()
+    .regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/)
+    .max(64)
+    .refine(n => !(n in Object.prototype), 'Object의 속성 이름(constructor 등)은 인자 이름으로 쓸 수 없다'),
   description: z.string().optional(),
   required: z.boolean().optional()
 });

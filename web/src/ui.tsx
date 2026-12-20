@@ -220,8 +220,9 @@ export function actorText(a?: { kind: string; user: string | null; client?: stri
 
 /** 줄 단위 차이(LCS). 변경 전후 비교에 쓴다. */
 export function lineDiff(a: string, b: string): { op: ' ' | '-' | '+'; line: string }[] {
-  const x = a.split('\n');
-  const y = b.split('\n');
+  // 빈 값은 줄이 없는 것으로 본다(신규 제안에서 빈 '-' 줄이 보이지 않게)
+  const x = a === '' ? [] : a.split('\n');
+  const y = b === '' ? [] : b.split('\n');
   const n = x.length;
   const m = y.length;
   const dp: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));

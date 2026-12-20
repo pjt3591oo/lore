@@ -59,6 +59,12 @@ async function skillCatalogFor(p: Principal): Promise<SkillCatalog | undefined> 
 
 export async function createLoreServer(ctx: McpRequestContext, p: Principal): Promise<McpServer> {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: SERVER_INSTRUCTIONS });
+  // SDK가 입력 스키마 검사에서 거절한 호출도 다른 오류와 같은 형식({ error: { code, message, hint } })으로 돌려준다.
+  // 그러지 않으면 에이전트는 문장으로 된 오류를 받아 code로 분기하지 못한다.
+  (server as unknown as { createToolError: (m: string) => unknown }).createToolError = (message: string) => ({
+    content: [{ type: 'text', text: JSON.stringify({ error: new LoreError('invalid_argument', message.replace(/^Input validation error: /, ''), '도구의 입력 스키마를 확인한다.').toJSON() }) }],
+    isError: true
+  });
 
   // 도구는 항상 같은 순서로 등록한다(tools/list 순서 고정).
   server.registerTool(
@@ -79,9 +85,9 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
       description:
         "도메인 트리나 한 도메인의 단위 목록을 본다. domain을 비우면 최상위 도메인과 단위 수를, 주면 하위 도메인과 그 도메인의 단위(id, title, summary)를 돌려준다. type: 'skill' 또는 'prompt'로 스킬과 프롬프트 목록을 얻는다.",
       inputSchema: z.object({
-        domain: z.string().optional().describe('도메인 경로. 예: finance/settlement'),
+        domain: z.string().max(200).optional().describe('도메인 경로. 예: finance/settlement'),
         type: z.enum(UNIT_TYPES).optional().describe('유형 필터'),
-        cursor: z.string().optional().describe('이전 응답의 next_cursor')
+        cursor: z.string().max(200).optional().describe('이전 응답의 next_cursor')
       }),
       outputSchema: z.object({ domain: z.string().nullable(), domains: z.array(anyObj), units: z.array(anyObj), next_cursor: z.string().nullable() }),
       annotations: RO
@@ -97,14 +103,14 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
     'lore_search',
     {
       title: '지식 검색',
-      description: `질의로 지식 단위를 찾는다. 결과에는 요약만 싣는다. 본문은 lore_read로 읽는다. 기본은 active 상태만, limit 기본 10·최대 ${SEARCH_MAX_LIMIT}.`,
+      description: `질의로 지식 단위를 찾는다. 결과에는 요약만 싣는다. 본문은 lore_read로 읽는다. 기본은 active 상태만, limit 기본 10·최대 ${SEARCH_MAX_LIMIT}. 유효 기간이 있는 단위는 valid_from·valid_until과 in_effect(오늘 시행 중인지)가 붙는다. 같은 주제가 여럿이면 in_effect가 true인 쪽을 답한다.`,
       inputSchema: z.object({
-        query: z.string().min(1).describe('찾을 내용. 문장이나 키워드'),
+        query: z.string().min(1).max(1000).describe('찾을 내용. 문장이나 키워드'),
         type: z.enum(UNIT_TYPES).optional(),
-        domain: z.string().optional().describe('도메인 경로. 하위 도메인을 포함한다'),
+        domain: z.string().max(200).optional().describe('도메인 경로. 하위 도메인을 포함한다'),
         include_inactive: z.boolean().optional().describe('deprecated, superseded도 포함'),
         limit: z.number().int().min(1).max(SEARCH_MAX_LIMIT).optional(),
-        cursor: z.string().optional()
+        cursor: z.string().max(200).optional()
       }),
       outputSchema: z.object({ results: z.array(anyObj), next_cursor: z.string().nullable(), mode: z.string() }),
       annotations: RO
@@ -122,7 +128,7 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
       title: '단위 본문 읽기',
       description: `단위의 전체 필드와 인용용 cite를 돌려준다. ids는 최대 ${READ_MAX_IDS}개, 응답 본문 합계는 2만 자까지이고 넘는 단위는 본문 없이 truncated: true로 온다.`,
       inputSchema: z.object({
-        ids: z.array(z.string()).min(1).describe('단위 id 목록'),
+        ids: z.array(z.string().max(100)).min(1).max(50).describe('단위 id 목록'),
         include_links: z.boolean().optional().describe('links 대상의 제목과 요약도 함께'),
         version: z.number().int().positive().optional().describe('과거 버전. id 하나와 함께 쓴다')
       }),
@@ -141,7 +147,7 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
     {
       title: '스킬 파일 읽기',
       description: "스킬 파일을 읽는다. path를 비우면 SKILL.md. 응답에 그 스킬의 파일 목록이 함께 온다. 스킬 목록은 lore_catalog에 type: 'skill'.",
-      inputSchema: z.object({ name: z.string().describe('스킬 이름(skill_name)'), path: z.string().optional().describe('스킬 폴더 안의 파일 경로') }),
+      inputSchema: z.object({ name: z.string().max(64).describe('스킬 이름(skill_name)'), path: z.string().max(300).optional().describe('스킬 폴더 안의 파일 경로') }),
       outputSchema: z.object({ skill: anyObj, path: z.string(), content: z.string(), files: z.array(anyObj) }),
       annotations: RO
     },
@@ -157,7 +163,7 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
     {
       title: '프롬프트 채우기',
       description: "프롬프트를 인자로 채워 완성된 메시지 목록을 돌려준다. 프롬프트 목록은 lore_catalog에 type: 'prompt'.",
-      inputSchema: z.object({ name: z.string().describe('프롬프트 이름(prompt_name)'), arguments: z.record(z.string(), z.string()).optional() }),
+      inputSchema: z.object({ name: z.string().max(64).describe('프롬프트 이름(prompt_name)'), arguments: z.record(z.string().max(64), z.string().max(20_000)).optional() }),
       outputSchema: z.object({ prompt: anyObj, messages: z.array(anyObj) }),
       annotations: RO
     },

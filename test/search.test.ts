@@ -53,6 +53,10 @@ test('키워드 검색어는 질문하는 말을 빼고 한글 낱말의 조사�
   ]);
   assert.deepEqual(keywordTerms('뭐야'), [{ term: '뭐야', stem: '뭐야' }], '질문하는 말뿐이면 그대로 찾는다');
   assert.deepEqual(keywordTerms('은행'), [{ term: '은행', stem: '은행' }], '두 글자보다 짧게 떼지 않는다');
+  assert.deepEqual(keywordTerms('병가랑 연차'), [
+    { term: '병가랑', stem: '병가' },
+    { term: '연차', stem: '연차' }
+  ]);
 });
 
 test('임베딩 서버가 없어도 조사가 붙은 질문으로 찾는다', async () => {

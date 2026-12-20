@@ -70,3 +70,19 @@ test('퇴사한 사람은 user disable로 모든 토큰이 끊기고 그룹이 �
   const [log] = await sql(`SELECT action, target FROM audit_log WHERE action = 'principal_disable'`);
   assert.deepEqual(log, { action: 'principal_disable', target: 'leaver' });
 });
+
+test('관리자는 화면에서 다른 사람을 비활성화하고, 자기 자신은 비활성화하지 못한다', async () => {
+  cli(env, 'user', 'set', 'boss', '--groups', 'lore-admins');
+  cli(env, 'user', 'set', 'mover', '--groups', 'people-team');
+  const boss = issue(env, 'boss', 'read,propose');
+  const mover = issue(env, 'mover', 'read');
+  const self = await api(port, boss, '/principals/boss/disable', { method: 'POST' });
+  assert.equal(self.status, 400);
+  assert.equal(await me(boss), 200);
+  const r = await api(port, boss, '/principals/mover/disable', { method: 'POST' });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.equal(r.json.revoked.length, 1);
+  assert.equal(await me(mover), 401);
+  assert.equal((await api(port, mover, '/principals/boss/disable', { method: 'POST' })).status, 401);
+  assert.equal((await api(port, boss, '/principals/nobody/disable', { method: 'POST' })).status, 404);
+});

@@ -5,13 +5,13 @@ import { CheckIcon, CopyIcon, InfoCircledIcon, Pencil1Icon } from '@radix-ui/rea
 import { api } from '../api';
 import { EmptyRow, ErrorBox, Field, Loadable, Muted, PageHeader, SectionTitle, fmtDate, useLoad } from '../ui';
 
-export function Settings({ me }: { me: { user: string; admin: boolean; can_propose?: boolean } }) {
+export function Settings({ me }: { me: { user: string; admin: boolean; can_propose?: boolean; token_id?: string } }) {
   const cfg = useLoad(() => api('/config'), []);
   return (
     <>
       <PageHeader title="설정" description="도메인과 소유자, 권한 그룹, 액세스 토큰, 클라이언트 연결 방법을 관리한다." />
       <Domains admin={me.admin} />
-      {me.admin && <Principals />}
+      {me.admin && <Principals self={me.user} />}
       <Tokens me={me} />
       <Loadable state={cfg}>{(c: any) => <ConnectGuide url={c.mcp_url} oauth={!!c.oauth} />}</Loadable>
     </>
@@ -100,7 +100,7 @@ function Domains({ admin }: { admin: boolean }) {
   );
 }
 
-function Principals() {
+function Principals({ self }: { self: string }) {
   const p = useLoad(() => api('/principals'), []);
   const [name, setName] = useState('');
   const [groups, setGroups] = useState('');
@@ -135,6 +135,39 @@ function Principals() {
                     >
                       <Pencil1Icon />
                     </IconButton>
+                    {r.name !== self && (
+                    <AlertDialog.Root>
+                      <AlertDialog.Trigger>
+                        <Button size="1" variant="ghost" color="red" ml="3">
+                          비활성화
+                        </Button>
+                      </AlertDialog.Trigger>
+                      <AlertDialog.Content maxWidth="440px">
+                        <AlertDialog.Title>{r.name}을(를) 비활성화할까?</AlertDialog.Title>
+                        <AlertDialog.Description size="2">
+                          이 사람의 액세스 토큰을 모두 회수하고 그룹을 비운다. 퇴사·이동한 사람에게 쓴다. OAuth로 다시 로그인하면 IdP의 그룹을 다시 받는다.
+                        </AlertDialog.Description>
+                        <Flex gap="3" mt="4" justify="end">
+                          <AlertDialog.Cancel>
+                            <Button variant="soft" color="gray">
+                              취소
+                            </Button>
+                          </AlertDialog.Cancel>
+                          <AlertDialog.Action>
+                            <Button
+                              color="red"
+                              onClick={async () => {
+                                await api(`/principals/${encodeURIComponent(r.name)}/disable`, { method: 'POST' });
+                                p.reload();
+                              }}
+                            >
+                              비활성화
+                            </Button>
+                          </AlertDialog.Action>
+                        </Flex>
+                      </AlertDialog.Content>
+                    </AlertDialog.Root>
+                    )}
                   </Table.Cell>
                 </Table.Row>
               ))}
@@ -189,7 +222,7 @@ function CopyButton({ text, label = '복사' }: { text: string; label?: string }
   );
 }
 
-function Tokens({ me }: { me: { user: string; admin: boolean; can_propose?: boolean } }) {
+function Tokens({ me }: { me: { user: string; admin: boolean; can_propose?: boolean; token_id?: string } }) {
   const t = useLoad(() => api('/tokens'), []);
   const [label, setLabel] = useState('');
   const [propose, setPropose] = useState(false);
@@ -197,7 +230,7 @@ function Tokens({ me }: { me: { user: string; admin: boolean; can_propose?: bool
   const [err, setErr] = useState<Error | null>(null);
   return (
     <section>
-      <SectionTitle description="OAuth를 쓰기 어려운 클라이언트용이다. 90일 동안 유효하고, 읽기와 제안 권한을 나눠 발급한다.">액세스 토큰</SectionTitle>
+      <SectionTitle description="OAuth를 쓰기 어려운 클라이언트용이다. 90일 동안 유효하고(토큰으로 로그인해 발급하면 그 토큰의 만료일을 넘지 않는다), 읽기와 제안 권한을 나눠 발급한다.">액세스 토큰</SectionTitle>
       <Loadable state={t}>
         {(rows: any[]) => (
           <Table.Root variant="surface">
@@ -243,6 +276,7 @@ function Tokens({ me }: { me: { user: string; admin: boolean; can_propose?: bool
                           <AlertDialog.Title>토큰을 회수할까?</AlertDialog.Title>
                           <AlertDialog.Description size="2">
                             “{r.label}” 토큰을 쓰는 클라이언트는 바로 연결이 끊긴다.
+                            {r.id === me.token_id && ' 지금 이 화면에 로그인한 토큰이라 회수하면 로그아웃된다.'}
                             {rows.some(x => x.parent_id === r.id && x.state === 'active') && ' 이 토큰으로 로그인해 발급한 토큰도 함께 회수된다.'} 되돌릴 수 없다.
                           </AlertDialog.Description>
                           <Flex gap="3" mt="4" justify="end">
@@ -256,7 +290,9 @@ function Tokens({ me }: { me: { user: string; admin: boolean; can_propose?: bool
                                 color="red"
                                 onClick={async () => {
                                   await api(`/tokens/${r.id}`, { method: 'DELETE' });
-                                  t.reload();
+                                  // 로그인한 토큰을 회수했으면 로그인 화면으로 돌아간다
+                                  if (r.id === me.token_id) location.reload();
+                                  else t.reload();
                                 }}
                               >
                                 회수

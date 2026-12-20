@@ -262,6 +262,8 @@ export function restApi(): Hono<Env> {
     const p = P(c);
     requireAdmin(p);
     requireWrite(p);
+    // 자기 자신을 막으면 화면에서 바로 로그아웃되고, 관리자가 혼자면 관리 화면을 쓸 사람이 없어진다(CLI로는 할 수 있다)
+    if (c.req.param('name') === p.user) throw new LoreError('invalid_argument', '자기 자신은 비활성화할 수 없다.', '다른 관리자에게 맡기거나 CLI의 lore user disable을 쓴다.');
     const r = await disablePrincipal(c.req.param('name'));
     if (!r.found) throw new LoreError('not_found', `사용자를 찾을 수 없다: ${c.req.param('name')}`, '');
     await audit(null, actorOf(p), 'principal_disable', c.req.param('name'), { revoked: r.revoked });

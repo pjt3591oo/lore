@@ -359,6 +359,8 @@ export interface ReadItem {
   linked?: { rel: string; id: string; title: string; summary: string; status: string }[];
   /** 대체가 이어진 단위에서 마지막 대체 단위 */
   latest?: { id: string; title: string; status: string };
+  /** 앞날부터 시행되는 개정이 승인돼 시행일에 이 단위를 대체할 예정이면 그 단위(읽을 수 있을 때만) */
+  replaced_on?: { date: string; id: string; title: string; summary: string };
 }
 
 export interface ReadResult {
@@ -416,6 +418,18 @@ export async function read(p: Principal, opts: { ids: string[]; include_links?: 
         next = await getUnit(p, next.superseded_by);
       }
       if (next && next.id !== u.superseded_by) item.latest = { id: next.id, title: next.title, status: next.status };
+    }
+    // 예약된 대체: 지금은 현행이지만 시행일에 다른 단위로 바뀐다. 에이전트가 "다음 달부터는?"에 답할 수 있게 함께 준다.
+    if (u.status === 'active' && u.valid_until && !opts.version) {
+      const job = (
+        await db().query<{ by: string; from: string }>(
+          `SELECT payload->>'by' AS by, payload->>'from' AS "from" FROM jobs
+            WHERE kind = 'supersede_at' AND status IN ('queued','running') AND payload->>'unit_id' = $1 ORDER BY id DESC LIMIT 1`,
+          [u.id]
+        )
+      ).rows[0];
+      const succ = job && (await getUnit(p, job.by));
+      if (job && succ && succ.status === 'active') item.replaced_on = { date: job.from, id: succ.id, title: succ.title, summary: succ.summary };
     }
     if (u.body.length > budget) {
       const { body: _b, ...rest } = u;

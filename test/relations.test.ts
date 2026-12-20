@@ -102,6 +102,12 @@ test('앞날부터 시행되는 개정으로 대체하면 기존 단위는 시�
   const byId = new Map(found.data.results.map((x: any) => [x.id, x]));
   assert.equal((byId.get(old) as any)?.in_effect, true);
   assert.equal((byId.get(neu) as any)?.in_effect, false);
+  // 에이전트가 기존 단위를 읽으면 시행일에 바뀔 단위를 함께 받는다
+  const rd = await call(agent, 'lore_read', { ids: [old] });
+  assert.deepEqual(
+    { date: rd.data.units[0].replaced_on?.date, id: rd.data.units[0].replaced_on?.id },
+    { date: next, id: neu }
+  );
   const [job] = await sql(`SELECT payload, run_after > now() AS later FROM jobs WHERE kind = 'supersede_at' AND payload->>'unit_id' = $1`, [old]);
   assert.equal(job.payload.by, neu);
   assert.equal(job.later, true);

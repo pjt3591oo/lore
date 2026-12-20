@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { AlertDialog, Badge, Box, Button, Callout, Card, Checkbox, Code, Flex, Grid, IconButton, Table, Tabs, Text, TextField, Tooltip } from '@radix-ui/themes';
 import { CheckIcon, CopyIcon, InfoCircledIcon, Pencil1Icon } from '@radix-ui/react-icons';
 import { api } from '../api';
-import { EmptyRow, ErrorBox, Field, Loadable, Muted, PageHeader, SectionTitle, fmtDate, useLoad } from '../ui';
+import { EmptyRow, ErrorBox, Field, Loadable, Muted, Notice, PageHeader, SectionTitle, fmtDate, useLoad } from '../ui';
 
 export function Settings({ me }: { me: { user: string; admin: boolean; can_propose?: boolean; token_id?: string } }) {
   const cfg = useLoad(() => api('/config'), []);
@@ -22,6 +22,7 @@ function Domains({ admin }: { admin: boolean }) {
   const d = useLoad(() => api('/domains'), []);
   const [f, setF] = useState({ path: '', owner: '', read: '', description: '' });
   const [err, setErr] = useState<Error | null>(null);
+  const [warnings, setWarnings] = useState<string[]>([]);
   return (
     <section>
       <SectionTitle description="하위 도메인은 읽기 그룹을 비우면 상위 권한을 상속한다. 최상위에서 비우면 전 직원(all)이 읽는다.">도메인과 소유자</SectionTitle>
@@ -34,6 +35,7 @@ function Domains({ admin }: { admin: boolean }) {
                 <Table.ColumnHeaderCell>소유자</Table.ColumnHeaderCell>
                 <Table.ColumnHeaderCell>읽기 그룹</Table.ColumnHeaderCell>
                 <Table.ColumnHeaderCell>설명</Table.ColumnHeaderCell>
+                <Table.ColumnHeaderCell />
               </Table.Row>
             </Table.Header>
             <Table.Body>
@@ -56,6 +58,16 @@ function Domains({ admin }: { admin: boolean }) {
                   <Table.Cell>
                     <Muted>{r.description}</Muted>
                   </Table.Cell>
+                  <Table.Cell justify="end">
+                    <IconButton
+                      size="1"
+                      variant="ghost"
+                      aria-label={`${r.path} 고치기`}
+                      onClick={() => setF({ path: r.path, owner: r.owner, read: (r.read_groups ?? []).join(', '), description: r.description ?? '' })}
+                    >
+                      <Pencil1Icon />
+                    </IconButton>
+                  </Table.Cell>
                 </Table.Row>
               ))}
             </Table.Body>
@@ -67,8 +79,10 @@ function Domains({ admin }: { admin: boolean }) {
           onSubmit={async e => {
             e.preventDefault();
             setErr(null);
+            setWarnings([]);
             try {
-              await api('/domains', { method: 'POST', body: { path: f.path, owner: f.owner, read_groups: f.read ? f.read.split(',').map(s => s.trim()) : null, description: f.description } });
+              const r = await api('/domains', { method: 'POST', body: { path: f.path, owner: f.owner, read_groups: f.read ? f.read.split(',').map(s => s.trim()).filter(Boolean) : null, description: f.description } });
+              setWarnings(r.warnings ?? []);
               setF({ path: '', owner: '', read: '', description: '' });
               d.reload();
             } catch (x) {
@@ -91,9 +105,14 @@ function Domains({ admin }: { admin: boolean }) {
             </Field>
           </Grid>
           <Flex justify="end" mt="3">
-            <Button type="submit">{admin ? '추가·수정' : '하위 도메인 추가'}</Button>
+            <Button type="submit">{admin ? '추가·수정' : '하위 도메인 추가·내 도메인 수정'}</Button>
           </Flex>
         </form>
+        {warnings.map(w => (
+          <Notice key={w} color="amber">
+            {w}
+          </Notice>
+        ))}
         {err && <ErrorBox error={err} />}
       </Card>
     </section>

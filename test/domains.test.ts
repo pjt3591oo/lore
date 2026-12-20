@@ -1,0 +1,51 @@
+// 도메인 설정: 누가 만들고 고칠 수 있는지, 잘못 적은 소유자.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import type { ChildProcess } from 'node:child_process';
+import { api, baseEnv, cli, issue, resetDb, startServer } from './helpers.js';
+
+const port = 19650 + Math.floor(Math.random() * 30);
+const env = baseEnv(port, { LORE_LLM_URL: '', LORE_EMBED_URL: 'none' });
+let server: ChildProcess;
+let closer: string, fin: string, admin: string;
+
+before(async () => {
+  await resetDb();
+  cli(env, 'migrate');
+  cli(env, 'domain', 'add', 'finance', '--owner', 'finance-team');
+  cli(env, 'domain', 'add', 'finance/closing', '--owner', 'closing-team', '--read', 'finance-team');
+  cli(env, 'user', 'set', 'cara', '--groups', 'closing-team');
+  cli(env, 'user', 'set', 'fred', '--groups', 'finance-team');
+  cli(env, 'user', 'set', 'ada', '--groups', 'lore-admins');
+  closer = issue(env, 'cara', 'read,propose');
+  fin = issue(env, 'fred', 'read,propose');
+  admin = issue(env, 'ada', 'read,propose');
+  server = await startServer(env);
+});
+after(() => server?.kill());
+
+const save = (t: string, body: Record<string, unknown>) => api(port, t, '/domains', { method: 'POST', body });
+
+test('하위 도메인 소유자는 상위를 소유하지 않아도 자기 도메인을 고친다', async () => {
+  const r = await save(closer, { path: 'finance/closing', owner: 'closing-team', read_groups: ['finance-team'], description: '월 결산' });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.deepEqual(r.json.warnings, []);
+  // 그러나 상위 도메인이나 남의 새 하위 도메인은 못 만든다
+  assert.equal((await save(closer, { path: 'finance', owner: 'closing-team' })).status, 403);
+  assert.equal((await save(closer, { path: 'finance/tax', owner: 'closing-team' })).status, 403);
+  // 자기 도메인 아래 하위 도메인은 만든다
+  assert.equal((await save(closer, { path: 'finance/closing/q4', owner: 'closing-team' })).status, 200);
+});
+
+test('상위 소유자는 하위 도메인을 만들고 고친다', async () => {
+  assert.equal((await save(fin, { path: 'finance/tax', owner: 'finance-team' })).status, 200);
+  assert.equal((await save(fin, { path: 'finance/closing', owner: 'closing-team', description: '상위 소유자가 고친 설명' })).status, 200);
+});
+
+test('소유자 이름이 어떤 사용자·그룹과도 맞지 않으면 알려 준다', async () => {
+  const r = await save(admin, { path: 'legal', owner: 'legl-team' });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.warnings.length, 1);
+  assert.match(r.json.warnings[0], /legl-team/);
+  assert.deepEqual((await save(admin, { path: 'legal', owner: 'ada' })).json.warnings, [], '사용자 이름도 소유자가 될 수 있다');
+});

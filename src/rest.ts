@@ -247,15 +247,22 @@ export function restApi(): Hono<Env> {
     const domains = await loadDomains();
     const parent = b.path.includes('/') ? b.path.slice(0, b.path.lastIndexOf('/')) : null;
     if (parent && !domains.some(d => d.path === parent)) throw new LoreError('invalid_argument', `상위 도메인이 없다: ${parent}`, '');
-    // 최상위 도메인은 관리자가, 하위 도메인은 상위 도메인 소유자도 만들 수 있다
-    if (!(isAdmin(p) || (parent && ownsDomain(p, domains, parent)))) throw new LoreError('forbidden', '도메인을 만들 권한이 없다.', '');
+    // 최상위 도메인은 관리자가, 하위 도메인은 상위 도메인 소유자도 만들 수 있다. 이미 있는 도메인은 그 도메인(또는 상위)의 소유자가 고친다.
+    const exists = domains.some(d => d.path === b.path);
+    const allowed = isAdmin(p) || (exists ? ownsDomain(p, domains, b.path) : !!parent && ownsDomain(p, domains, parent));
+    if (!allowed) throw new LoreError('forbidden', exists ? '이 도메인을 고칠 권한이 없다.' : '도메인을 만들 권한이 없다.', '');
+    // 소유자 이름을 잘못 적으면 그 도메인의 제안을 관리자 말고는 아무도 검토하지 못한다
+    const known = (
+      await db().query(`SELECT 1 FROM principals WHERE name = $1 OR $1 = ANY(groups) LIMIT 1`, [b.owner])
+    ).rows.length > 0;
+    const warnings = known ? [] : [`소유자 '${b.owner}'와 같은 이름의 사용자나 그룹이 아직 없다. 이 도메인의 제안은 그 사람·그룹이 생길 때까지 관리자만 검토할 수 있다.`];
     await db().query(
       `INSERT INTO domains (path, owner, read_groups, description) VALUES ($1,$2,$3,$4)
        ON CONFLICT (path) DO UPDATE SET owner = excluded.owner, read_groups = excluded.read_groups, description = excluded.description`,
       [b.path, b.owner, b.read_groups ?? null, b.description ?? '']
     );
     await audit(null, actorOf(p), 'domain_upsert', b.path, b);
-    return c.json({ ok: true });
+    return c.json({ ok: true, warnings });
   });
 
   api.get('/principals', async c => {

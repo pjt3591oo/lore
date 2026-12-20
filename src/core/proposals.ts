@@ -538,11 +538,14 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
   checks.auto_approvable =
     checks.sensitive.length === 0 && !checks.security_review_required && (await isAutoApprovable(input.action, current, input.unit));
 
-  if (p.auth !== 'system') {
+  /** 대기 제안 한도. 세기와 저장 사이에 같은 사람의 다른 제안이 끼어들지 못하게 사람별 잠금 안에서 센다(동시에 몰아 보내 한도를 넘기던 문제). */
+  const checkPendingLimit = async (c: Tx) => {
+    if (p.auth === 'system') return;
+    await c.query(`SELECT pg_advisory_xact_lock(hashtext('lore:pending:' || $1))`, [p.user]);
     // 대상이 그 사이 바뀌어 승인될 수 없는 수정 제안(낡은 제안)은 세지 않는다. 제안자가 어쩔 수 없이 한도에 갇히지 않게 한다.
     const n = Number(
       (
-        await db().query(
+        await c.query(
           `SELECT count(*) FROM proposals pr LEFT JOIN units u ON u.id = pr.target_id
             WHERE pr.status = 'pending' AND pr.proposed_by->>'user' = $1 AND NOT (pr.action = 'update' AND pr.base_version IS DISTINCT FROM u.version)`,
           [p.user]
@@ -552,11 +555,12 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
     if (n >= config.maxPendingPerUser) {
       throw new LoreError('rate_limited', `검토를 기다리는 제안이 이미 ${n}건이다.`, '앞선 제안이 검토된 뒤에 다시 제안한다. 같은 내용을 되풀이해 제안하지 않는다. 필요 없어진 제안은 뷰 페이지에서 철회한다.');
     }
-  }
+  };
 
   const id = 'pr_' + ulid();
   const actor = actorOf(p);
   await tx(async c => {
+    await checkPendingLimit(c);
     await c.query(
       `INSERT INTO proposals (id, action, target_id, unit, reason, sources, base_version, domain, checks, proposed_by)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,

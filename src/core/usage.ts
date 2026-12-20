@@ -1,8 +1,17 @@
 // 사용 로그: 도구 호출, 결과 0건 검색어, 자주 읽히는 단위, 재검토 기한이 지난 단위, 연결 기록.
 import { db } from '../db.js';
 import { isAdmin, readableDomains } from './access.js';
-import { isStale } from './units.js';
-import type { Principal } from './types.js';
+import { localDate } from './util.js';
+import { DEFAULT_REVIEW_INTERVAL, type Principal } from './types.js';
+
+/** 재검토 목록에 싣는 최대 개수. 기한이 많이 지난 것부터 싣고 전체 수는 따로 준다. */
+export const STALE_LIST_LIMIT = 200;
+
+/** units.isStale과 같은 규칙의 SQL. 재검토 기한(review_due)을 계산한다. decision, case는 주기가 없다. */
+const REVIEW_DUE_SQL = `CASE WHEN type IN ('decision','case') THEN NULL
+  ELSE reviewed_at + COALESCE(review_interval_days, CASE type ${Object.entries(DEFAULT_REVIEW_INTERVAL)
+    .map(([t, d]) => `WHEN '${t}' THEN ${Number(d)}`)
+    .join(' ')} END) END`;
 
 /** 사용 로그에 남길 인자. 긴 문자열은 잘라 로그 표가 부풀지 않게 한다. */
 function capArgs(v: unknown, depth = 0): unknown {
@@ -62,14 +71,21 @@ export async function usageSummary(p: Principal, days = 30) {
     q(`SELECT u.id, u.title, u.domain, count(*)::int reads FROM tool_calls t, unnest(t.unit_ids) uid JOIN units u ON u.id = uid
          WHERE t.tool = 'lore_read' AND t.at > now() - ($1 || ' days')::interval AND u.domain = ANY($2)
          GROUP BY u.id, u.title, u.domain ORDER BY reads DESC LIMIT 20`, [String(days), readable]),
-    q(`SELECT id, type, title, domain, owner, status, reviewed_at, review_interval_days, valid_until, review_requested FROM units WHERE status = 'active' AND domain = ANY($1)`, [readable]),
+    // 단위가 많으면 기한 지난 단위도 수만 개가 된다. 전부 내려보내지 않고 급한 것부터 앞쪽만 싣는다.
+    q(`WITH s AS (SELECT id, type, title, domain, owner, status, reviewed_at, review_interval_days, valid_until, review_requested, ${REVIEW_DUE_SQL} AS review_due
+                    FROM units WHERE status = 'active' AND domain = ANY($1))
+       SELECT *, count(*) OVER ()::int AS total FROM s
+        WHERE review_requested IS NOT NULL OR valid_until < $2::date OR review_due <= $2::date
+        ORDER BY (review_requested IS NULL), LEAST(COALESCE(review_due, 'infinity'::date), COALESCE(valid_until + 1, 'infinity'::date)), id
+        LIMIT $3`, [readable, localDate(), STALE_LIST_LIMIT]),
     q(`SELECT at, user_name, client, tool, args, result_count, error_code, duration_ms FROM tool_calls WHERE ($1::text IS NULL OR user_name = $1) ORDER BY at DESC LIMIT 100`, [who]),
     q(`SELECT coalesce(args->>'name','') AS name, tool, coalesce(client,'(unknown)') client, count(*)::int n
          FROM tool_calls WHERE tool IN ('lore_skill_get','lore_prompt_get','skills/get','prompts/get') AND at > now() - ($1 || ' days')::interval
          GROUP BY 1,2,3 ORDER BY n DESC`, [String(days)])
   ]);
-  const stale = staleRows.filter(r => isStale(r as any));
-  return { days, by_tool: byTool, by_client: byClient, zero_result_queries: zero, top_units: topUnits, stale_units: stale, recent_calls: recent, skill_usage: skillUse };
+  const staleTotal = staleRows[0]?.total ?? 0;
+  const stale = staleRows.map(({ total: _t, review_due: _d, ...r }) => r);
+  return { days, by_tool: byTool, by_client: byClient, zero_result_queries: zero, top_units: topUnits, stale_units: stale, stale_total: staleTotal, recent_calls: recent, skill_usage: skillUse };
 }
 
 export async function connectionReport() {

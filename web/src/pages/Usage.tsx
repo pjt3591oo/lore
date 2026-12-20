@@ -106,7 +106,9 @@ export function Usage() {
                 </Table.Root>
               </Box>
               <Box>
-                <SectionTitle>재검토 기한이 지난 단위</SectionTitle>
+                <SectionTitle>
+                  재검토 기한이 지난 단위{d.stale_total > d.stale_units.length && <Muted size="1"> (급한 {d.stale_units.length}개, 전체 {d.stale_total}개)</Muted>}
+                </SectionTitle>
                 <Table.Root variant="surface" size="1">
                   <Table.Body>
                     {d.stale_units.map((t: any) => (

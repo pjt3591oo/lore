@@ -50,8 +50,9 @@ export function isStale(u: { type: UnitType; status: string; reviewed_at: string
   if (u.valid_until && u.valid_until < localDate(today)) return true;
   const days = reviewInterval(u.type, u.review_interval_days);
   if (!days) return false;
-  const due = new Date(u.reviewed_at + 'T00:00:00Z').getTime() + days * 86_400_000;
-  return due < today.getTime();
+  // 재검토일(reviewed_at + 주기)이 오늘(LORE_TZ 날짜) 이전이거나 오늘이면 기한이 지났다. 사용 로그의 SQL과 같은 규칙이다.
+  const due = new Date(new Date(u.reviewed_at + 'T00:00:00Z').getTime() + days * 86_400_000).toISOString().slice(0, 10);
+  return due <= localDate(today);
 }
 
 export function rowToUnit(r: Record<string, any>, readGroups: string[]): Unit {

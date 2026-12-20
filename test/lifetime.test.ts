@@ -2,9 +2,11 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChildProcess } from 'node:child_process';
-import { api, baseEnv, cli, issue, resetDb, startServer } from './helpers.js';
+import pg from 'pg';
+import { api, baseEnv, cli, issue, resetDb, startServer, TEST_DB } from './helpers.js';
 import { localDate } from '../src/core/util.js';
 import { isStale, validity } from '../src/core/units.js';
+import { STALE_LIST_LIMIT } from '../src/core/usage.js';
 
 const port = 19560 + Math.floor(Math.random() * 30);
 const env = baseEnv(port, { LORE_LAUNCH_DATE: '2020-01-01', LORE_LLM_URL: '' });
@@ -69,4 +71,27 @@ test('유효 기간이 끝난 현행 단위는 재검토 대상 목록에 나온
   const u = await api(port, hr, '/usage?days=30');
   assert.equal(u.status, 200, JSON.stringify(u.json));
   assert.ok(u.json.stale_units.some((x: any) => x.id === id), JSON.stringify(u.json.stale_units.map((x: any) => x.title)));
+});
+
+test('재검토 대상이 많아도 사용 화면에는 급한 것부터 앞쪽만 싣고 전체 수를 준다', async () => {
+  // 기한이 지난 단위 250개를 바로 넣는다. 재검토일이 서로 달라 순서를 볼 수 있게 한다.
+  const c = new pg.Client({ connectionString: TEST_DB });
+  await c.connect();
+  await c.query(
+    `INSERT INTO units (id, type, title, summary, body, domain, tags, status, sources, owner, reviewed_at, links, extra, version, created_by, updated_by, search_text)
+     SELECT 'ku_bulk' || lpad(i::text, 21, '0'), 'rule', '오래된 규정 ' || i, '요약', '본문', 'hr', '{}', 'active', '[]', 'people-team',
+            DATE '2021-01-01' + i, '[]', '{}', 1, '{"kind":"human","user":"seed"}', '{"kind":"human","user":"seed"}', '오래된 규정'
+       FROM generate_series(1, 250) i`
+  );
+  // 다른 단위의 개정과 어긋난다고 판정된 단위는 재검토일과 상관없이 맨 앞에 온다
+  await c.query(`UPDATE units SET review_requested = '{"by_unit":"x","proposal_id":"y","reason":"z","at":"2026-01-01"}', reviewed_at = $1 WHERE id = 'ku_bulk' || lpad('250', 21, '0')`, [localDate()]);
+  await c.end();
+  const u = await api(port, hr, '/usage?days=30');
+  assert.equal(u.status, 200);
+  assert.equal(u.json.stale_units.length, STALE_LIST_LIMIT);
+  assert.ok(u.json.stale_total >= 251, String(u.json.stale_total));
+  assert.equal(u.json.stale_units[0].title, '오래된 규정 250');
+  assert.equal(u.json.stale_units[1].title, '2020년 재택근무 한시 규정', '유효 기간이 가장 먼저 끝난 단위가 다음이다');
+  assert.equal(u.json.stale_units[2].title, '오래된 규정 1');
+  for (const x of u.json.stale_units) assert.equal(isStale(x), true, `${x.title}은 isStale과 같은 규칙으로 골라야 한다`);
 });

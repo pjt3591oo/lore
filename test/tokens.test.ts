@@ -86,3 +86,21 @@ test('관리자는 화면에서 다른 사람을 비활성화하고, 자기 자�
   assert.equal((await api(port, mover, '/principals/boss/disable', { method: 'POST' })).status, 401);
   assert.equal((await api(port, boss, '/principals/nobody/disable', { method: 'POST' })).status, 404);
 });
+
+test('회수와 같은 때 그 토큰으로 발급한 토큰도 살아남지 않는다', async () => {
+  for (let round = 0; round < 3; round++) {
+    const parent = issue(env, 'dana', 'read,propose');
+    const [{ id: parentId }] = await sql(`SELECT id FROM access_tokens WHERE user_name = 'dana' AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1`);
+    const mints = Array.from({ length: 20 }, (_, i) => api(port, parent, '/tokens', { method: 'POST', body: { label: `경합${round}-${i}`, scopes: ['read'] } }));
+    await new Promise(r => setTimeout(r, 5 + round * 10));
+    const del = api(port, parent, `/tokens/${parentId}`, { method: 'DELETE' });
+    const results = await Promise.all([...mints, del]);
+    for (const r of results) assert.ok([200, 401].includes(r.status), `${r.status} ${JSON.stringify(r.json)}`);
+    const alive = await sql(
+      `WITH RECURSIVE tree AS (SELECT id FROM access_tokens WHERE id = $1 UNION SELECT t.id FROM access_tokens t JOIN tree ON t.parent_id = tree.id)
+       SELECT id FROM access_tokens WHERE id IN (SELECT id FROM tree) AND revoked_at IS NULL`,
+      [parentId]
+    );
+    assert.deepEqual(alive, [], `라운드 ${round}: 회수한 토큰 아래 살아 있는 토큰`);
+  }
+});

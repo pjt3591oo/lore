@@ -313,6 +313,8 @@ export interface ReadItem {
   unit: Unit | (Omit<Unit, 'body'> & { body?: undefined; truncated: true });
   cite: string;
   linked?: { rel: string; id: string; title: string; summary: string; status: string }[];
+  /** 대체가 이어진 단위에서 마지막 대체 단위 */
+  latest?: { id: string; title: string; status: string };
 }
 
 export interface ReadResult {
@@ -332,9 +334,18 @@ export async function getUnit(p: Principal, id: string, version?: number): Promi
     const snap = (await db().query('SELECT snapshot FROM unit_versions WHERE unit_id = $1 AND version = $2', [id, version])).rows[0];
     // 옛 버전은 그때의 도메인 권한을 따른다. 비공개 도메인에서 공개 도메인으로 옮긴 단위의 옛 내용이 새지 않게 한다.
     if (!snap || !readable.includes(snap.snapshot.domain)) return undefined;
-    return rowToUnit({ ...snap.snapshot }, eff.get(snap.snapshot.domain) ?? ['all']);
+    return hideUnreadableLinks(p, rowToUnit({ ...snap.snapshot }, eff.get(snap.snapshot.domain) ?? ['all']), readable);
   }
-  return rowToUnit(row, eff.get(row.domain)!);
+  return hideUnreadableLinks(p, rowToUnit(row, eff.get(row.domain)!), readable);
+}
+
+/** 읽을 수 없는 단위를 가리키는 링크는 뺀다. 읽을 수 없는 단위는 id도 드러내지 않는다(검색·읽기와 같은 규칙). */
+async function hideUnreadableLinks(p: Principal, u: Unit, readable: string[]): Promise<Unit> {
+  if (p.auth === 'system' || !u.links?.length) return u;
+  const ok = new Set(
+    (await db().query<{ id: string }>('SELECT id FROM units WHERE id = ANY($1) AND domain = ANY($2)', [u.links.map(l => l.target_id), readable])).rows.map(r => r.id)
+  );
+  return ok.size === u.links.length ? u : { ...u, links: u.links.filter(l => ok.has(l.target_id)) };
 }
 
 export async function read(p: Principal, opts: { ids: string[]; include_links?: boolean; version?: number }): Promise<ReadResult> {
@@ -352,6 +363,16 @@ export async function read(p: Principal, opts: { ids: string[]; include_links?: 
       continue;
     }
     const item: ReadItem = { unit: u, cite: cite(u) };
+    // 대체가 여러 번 이어졌으면 지금 현행인 마지막 단위를 함께 준다(B → C → D에서 B를 읽으면 D)
+    if (u.status === 'superseded' && u.superseded_by) {
+      let next: Unit | undefined = await getUnit(p, u.superseded_by);
+      const seen = new Set([u.id]);
+      while (next && next.status === 'superseded' && next.superseded_by && !seen.has(next.id) && seen.size < 10) {
+        seen.add(next.id);
+        next = await getUnit(p, next.superseded_by);
+      }
+      if (next && next.id !== u.superseded_by) item.latest = { id: next.id, title: next.title, status: next.status };
+    }
     if (u.body.length > budget) {
       const { body: _b, ...rest } = u;
       item.unit = { ...rest, truncated: true };

@@ -267,7 +267,7 @@ async function similarUnits(candidate: UnitInput, excludeId: string | null, read
     const linked = (
       await db().query<{ id: string }>(
         `SELECT id FROM units WHERE ($1::text IS NULL OR id <> $1) AND status = 'active' AND domain = ANY($2)
-            AND (($1::text IS NOT NULL AND links @> $3::jsonb) OR id = ANY($4)) ORDER BY updated_at DESC LIMIT 10`,
+            AND (($1::text IS NOT NULL AND links @> $3::jsonb) OR id = ANY($4) OR id = (SELECT superseded_by FROM units WHERE id = $1)) ORDER BY updated_at DESC LIMIT 10`,
         [excludeId, readable, JSON.stringify([{ target_id: excludeId }]), outgoing]
       )
     ).rows;
@@ -394,6 +394,8 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
   if (!p.scopes.includes('propose')) throw new LoreError('forbidden', '제안 권한(propose)이 없는 토큰이다.', '제안 권한이 있는 토큰을 발급받는다.');
   const input = proposeInputSchema.parse(cleanInput(raw));
   if (input.unit?.tags) input.unit.tags = [...new Set(input.unit.tags)];
+  // 같은 링크(관계와 대상이 같은 것)는 하나만 둔다
+  if (input.unit?.links) input.unit.links = input.unit.links.filter((l, i, a) => a.findIndex(x => x.rel === l.rel && x.target_id === l.target_id) === i);
   // 스킬 파일은 경로 순으로 둔다. 같은 폴더를 다른 순서로 읽어도 같은 내용으로 본다.
   if (input.unit?.files) input.unit.files = [...input.unit.files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const checks: Checks = { missing_fields: [], errors: [], duplicates: [], conflicts: [], sensitive: [], security_review_required: false, auto_approvable: false, warnings: [], pending: [], referenced_by: [] };
@@ -459,6 +461,11 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
       if (u.type && u.type !== current!.type) {
         const lost = EXTRA_FIELDS[current!.type].filter(k => (current as any)[k] !== undefined && !EXTRA_FIELDS[u.type!].includes(k));
         if (lost.length) checks.warnings.push(`유형이 ${current!.type}에서 ${u.type}으로 바뀌면서 ${lost.join(', ')} 필드가 사라진다.`);
+      }
+      // 대체된 단위를 되살리면 대체한 단위와 함께 현행이 된다
+      if (current!.status === 'superseded' && current!.superseded_by && (candidate.status ?? 'active') === 'active') {
+        const rep = (await db().query<{ id: string; title: string; status: string }>('SELECT id, title, status FROM units WHERE id = $1', [current!.superseded_by])).rows[0];
+        if (rep?.status === 'active') checks.warnings.push(`이 단위를 대체한 '${rep.title}'(${rep.id})가 현행이다. 되살리면 둘 다 현행이 되므로 그 단위를 폐기하거나 내용이 어긋나지 않는지 확인한다.`);
       }
       if (u.body !== undefined && u.body !== current!.body && (u.summary === undefined || u.summary === current!.summary)) {
         checks.warnings.push('본문이 바뀌었는데 summary는 그대로다. 검색 결과에는 summary가 실리므로 본문과 어긋나지 않는지 확인한다.');
@@ -707,7 +714,7 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     if (supersede.length && pr.action === 'deprecate') throw new LoreError('invalid_argument', 'deprecate 제안에는 supersede를 쓸 수 없다.', '');
     for (const sid of supersede) {
       const t = (await c.query('SELECT id, domain, status FROM units WHERE id = $1 FOR UPDATE', [sid])).rows[0];
-      if (!t || sid === pr.target_id) throw new LoreError('invalid_argument', `supersede 대상이 올바르지 않다: ${sid}`, '');
+      if (!t || sid === pr.target_id) throw new LoreError('invalid_argument', `supersede 대상이 올바르지 않다: ${sid}`, sid === pr.target_id ? '고치는 단위 자신은 대체할 수 없다.' : '있는 단위의 id를 넣는다.');
       if (t.status !== 'active') throw new LoreError('conflict', `supersede 대상이 현행이 아니다: ${sid} (${t.status})`, '');
       if (!owns(t.domain)) throw new LoreError('forbidden', `대체할 단위의 도메인(${t.domain}) 소유자가 아니다.`, '');
     }

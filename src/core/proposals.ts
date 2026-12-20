@@ -535,6 +535,26 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
       )
     ).rows.map(r => r.id);
   }
+  // 이 단위가 시행일에 다른 단위를 대체하기로 예약돼 있으면, 폐기하거나 시행일을 바꿀 때 그 단위의 유효 기간도 맞춰야 한다
+  if (current && current.status === 'active') {
+    const waiting = (
+      await db().query<{ unit_id: string; from: string; title: string; valid_until: string | null }>(
+        `SELECT j.payload->>'unit_id' AS unit_id, j.payload->>'from' AS "from", u.title, u.valid_until::text
+           FROM jobs j JOIN units u ON u.id = j.payload->>'unit_id'
+          WHERE j.kind = 'supersede_at' AND j.status IN ('queued','running') AND j.payload->>'by' = $1 AND u.status = 'active'`,
+        [current.id]
+      )
+    ).rows;
+    const leaving = input.action === 'deprecate' || (candidate?.status && candidate.status !== 'active');
+    const movedFrom = candidate && (candidate.valid_from ?? null) !== (current.valid_from ?? null) ? candidate.valid_from ?? null : undefined;
+    for (const w of waiting) {
+      if (leaving)
+        checks.warnings.push(`이 단위는 ${w.from}에 '${w.title}'(${w.unit_id})를 대체하기로 예약돼 있다. 현행에서 빠지면 대체는 일어나지 않고, 그 단위는 유효 기간이 ${w.valid_until ?? '(없음)'}에 끝난 채로 남는다. 그 단위의 valid_until도 함께 고친다.`);
+      else if (movedFrom !== undefined)
+        checks.warnings.push(`시행일이 바뀐다(${current.valid_from ?? '없음'} → ${movedFrom ?? '없음'}). '${w.title}'(${w.unit_id})는 유효 기간이 ${w.valid_until ?? '(없음)'}에 끝나도록 돼 있으니 새 시행일 전날로 함께 고친다. 대체는 새 시행일에 한다.`);
+    }
+  }
+
   checks.auto_approvable =
     checks.sensitive.length === 0 && !checks.security_review_required && (await isAutoApprovable(input.action, current, input.unit));
 
@@ -845,9 +865,10 @@ async function scheduleSupersede(c: Tx, id: string, byId: string, from: string, 
 }
 
 /** 시행일에 대체하는 작업을 넣는다. 이미 같은 단위의 예약이 있으면 넣지 않는다(백업을 다시 가져올 때). */
-export async function enqueueScheduledSupersede(c: Tx | null, id: string, byId: string, from: string, proposalId: string | null): Promise<boolean> {
+export async function enqueueScheduledSupersede(c: Tx | null, id: string, byId: string, from: string, proposalId: string | null, force = false): Promise<boolean> {
   const q = c ?? db();
-  const exists = (await q.query(`SELECT 1 FROM jobs WHERE kind = 'supersede_at' AND status IN ('queued','running') AND payload->>'unit_id' = $1`, [id])).rows.length > 0;
+  // 지금 돌고 있는 작업이 다시 예약할 때(force)는 자기 자신(running)을 세지 않는다
+  const exists = !force && (await q.query(`SELECT 1 FROM jobs WHERE kind = 'supersede_at' AND status IN ('queued','running') AND payload->>'unit_id' = $1`, [id])).rows.length > 0;
   if (exists) return false;
   // 시행일 0시(UTC)에 깨운다. 서버 시간대로 아직 그 날이 아니면 작업이 한 시간 뒤로 미룬다.
   const delay = Math.max(0, Date.parse(`${from}T00:00:00Z`) - Date.now());
@@ -870,10 +891,16 @@ export async function applyScheduledSupersede(job: { unit_id: string; by: string
   if (localDate() < job.from) return 'later';
   return tx(async c => {
     const u = (await c.query<{ status: string; valid_until: string | null }>(`SELECT status, valid_until::text FROM units WHERE id = $1 FOR UPDATE`, [job.unit_id])).rows[0];
-    const b = (await c.query<{ status: string }>(`SELECT status FROM units WHERE id = $1`, [job.by])).rows[0];
+    const b = (await c.query<{ status: string; valid_from: string | null }>(`SELECT status, valid_from::text FROM units WHERE id = $1`, [job.by])).rows[0];
     const system: Actor = { kind: 'system', user: null } as Actor;
     if (!u || u.status !== 'active' || b?.status !== 'active' || !u.valid_until || u.valid_until >= job.from) {
       await audit(c, system, 'supersede_skipped', job.unit_id, { ...job, unit_status: u?.status ?? null, valid_until: u?.valid_until ?? null, by_status: b?.status ?? null });
+      return 'skipped';
+    }
+    // 새 단위의 시행일이 그사이 뒤로 밀렸으면 지금 대체하지 않는다. 대체하면 둘 다 시행 중이 아닌 공백이 생긴다. 새 시행일로 다시 예약한다.
+    if (b.valid_from && b.valid_from > localDate()) {
+      await enqueueScheduledSupersede(c, job.unit_id, job.by, b.valid_from, job.proposal_id, true);
+      await audit(c, system, 'supersede_rescheduled', job.unit_id, { ...job, new_from: b.valid_from });
       return 'skipped';
     }
     await supersedeUnit(c, job.unit_id, job.by, job.proposal_id, system);

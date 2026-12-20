@@ -134,3 +134,30 @@ test('예약한 대체는 그사이 기존 단위의 유효 기간을 늘렸으�
   const [log] = await sql(`SELECT detail FROM audit_log WHERE action = 'supersede_skipped' AND target = $1`, [old]);
   assert.equal(log.detail.by, neu);
 });
+
+test('예약된 개정의 시행일이 밀리면 경고하고, 대체도 새 시행일로 미룬다', async () => {
+  const y = new Date().getUTCFullYear() + 1;
+  const old = await make(hr, { title: '사내 대출 이자율', summary: '연 2%다.', body: '사내 대출 이자율은 연 2%다.' });
+  const neu = await make(hr, { title: '사내 대출 이자율 개정', summary: '연 3%다.', body: '사내 대출 이자율은 연 3%다.', valid_from: `${y}-03-01` }, [old]);
+
+  // 시행일을 5월로 미루는 수정: 기존 단위의 유효 기간도 고치라고 알린다
+  const move = await prop(hr, { action: 'update', target_id: neu, base_version: 1, unit: { valid_from: `${y}-05-01` } });
+  assert.equal(move.status, 200, JSON.stringify(move.json));
+  assert.ok(move.json.checks.warnings.some((w: string) => w.includes(old) && w.includes('시행일이 바뀐다')), JSON.stringify(move.json.checks.warnings));
+  assert.equal((await dec(hr, move.json.proposal_id)).status, 200);
+
+  // 폐기하려 하면 대체가 일어나지 않는다고 알린다
+  const drop = await prop(hr, { action: 'deprecate', target_id: neu });
+  assert.ok(drop.json.checks.warnings.some((w: string) => w.includes(old) && w.includes('대체는 일어나지 않고')), JSON.stringify(drop.json.checks.warnings));
+  await api(port, hr, `/proposals/${drop.json.proposal_id}/withdraw`, { method: 'POST', body: {} });
+
+  // 예약했던 3월이 왔다고 치고 작업을 돌린다: 새 단위는 아직 시행 전이라 대체하지 않고 5월로 다시 예약한다
+  // 서버의 작업자도 돌고 있으므로 단위를 먼저 고친 뒤 작업을 깨운다
+  await sql(`UPDATE units SET valid_until = '2020-01-01' WHERE id = $1`, [old]);
+  await sql(`UPDATE jobs SET payload = payload || '{"from":"2020-01-02"}', run_after = now() WHERE kind = 'supersede_at' AND payload->>'unit_id' = $1`, [old]);
+  cli(env, 'jobs');
+  const [after] = await sql(`SELECT status FROM units WHERE id = $1`, [old]);
+  assert.equal(after.status, 'active', '새 단위가 시행 전이면 대체하지 않는다');
+  const queued = await sql(`SELECT payload->>'from' AS "from" FROM jobs WHERE kind = 'supersede_at' AND status = 'queued' AND payload->>'unit_id' = $1`, [old]);
+  assert.deepEqual(queued, [{ from: `${y}-05-01` }]);
+});

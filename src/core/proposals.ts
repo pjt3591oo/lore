@@ -1108,15 +1108,50 @@ export async function recheckUnit(job: { unit_id: string; version: number; propo
 export async function propagateRevision(job: { unit_id: string; version: number; proposal_id: string; judged?: string[]; since?: string }): Promise<'done' | 'later' | 'skipped'> {
   const u = await readyToJudge(job);
   if (typeof u === 'string') return u;
-  // 승인 때 이미 판정한 단위와 이 단위 때문에 이미 요청을 받은 단위는 다시 묻지 않는다
-  const already = (await db().query<{ id: string }>(`SELECT id FROM units WHERE review_requested->>'by_unit' = $1`, [u.id])).rows.map(r => r.id);
-  const ids = await wideCandidates(u, new Set([...(job.judged ?? []), ...already]));
+  // 이 단위 때문에 재검토 요청을 받은 단위: 이번 개정이 붙인 요청은 그대로 두고, 앞선 개정이 붙인 요청은 지금 내용으로 다시 판정한다.
+  // 개정을 되돌렸으면(25일 → 26일 → 25일) 그 단위는 더는 어긋나지 않으므로 요청을 거둔다.
+  const flaggedRows = (
+    await db().query<{ id: string; p: string | null; rel: string | null }>(
+      `SELECT id, review_requested->>'proposal_id' AS p, review_requested->>'relation' AS rel FROM units WHERE status = 'active' AND review_requested->>'by_unit' = $1`,
+      [u.id]
+    )
+  ).rows;
+  const stale = flaggedRows.filter(r => r.p !== job.proposal_id);
+  const fresh = flaggedRows.filter(r => r.p === job.proposal_id).map(r => r.id);
+  // 승인 때 이미 판정한 단위는 다시 묻지 않는다(앞선 개정의 요청이 남은 단위는 예외)
+  const wide = await wideCandidates(u, new Set([...(job.judged ?? []), ...fresh, ...stale.map(r => r.id)]));
+  const ids = [...stale.map(r => r.id), ...wide];
   const judgments = ids.length ? await judgeWide(unitToInput(u), ids) : [];
   if (!judgments) return 'later';
-  const contradicting = judgments.filter(j => j.relation === 'contradicts');
+  const staleIds = new Set(stale.map(r => r.id));
+  const contradicting = judgments.filter(j => j.relation === 'contradicts' && !staleIds.has(j.id));
   const actor: Actor = { kind: 'system', user: null } as Actor;
   return tx(async (c): Promise<'done'> => {
     const flagged: string[] = [];
+    const withdrawn: string[] = [];
+    for (const r of stale) {
+      const j = judgments.find(x => x.id === r.id);
+      if (!j) continue; // 판정을 받지 못한 단위는 그대로 둔다
+      const still = j.relation === 'contradicts' || (r.rel === 'duplicate' && j.relation === 'duplicate');
+      if (still) {
+        // 지금 내용과도 어긋난다: 요청을 이번 개정 기준으로 새로 적는다
+        await c.query(
+          `UPDATE units SET review_requested = review_requested || jsonb_build_object('proposal_id', $3::text, 'reason', $4::text, 'at', $5::text)
+            WHERE id = $1 AND review_requested->>'by_unit' = $2`,
+          [r.id, u.id, job.proposal_id, j.reason, new Date().toISOString()]
+        );
+      } else {
+        const w = await c.query(`UPDATE units SET review_requested = NULL WHERE id = $1 AND review_requested->>'by_unit' = $2 AND review_requested->>'proposal_id' IS NOT DISTINCT FROM $3 RETURNING id`, [
+          r.id,
+          u.id,
+          r.p
+        ]);
+        if (w.rowCount) {
+          withdrawn.push(r.id);
+          await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: u.id, proposal_id: r.p, revision: job.proposal_id, why: 'revised', reason: j.reason });
+        }
+      }
+    }
     for (const j of contradicting) {
       const req: ReviewRequest = { by_unit: u.id, proposal_id: job.proposal_id, reason: j.reason, at: new Date().toISOString() };
       // 다른 개정이 붙인 요청은 덮어쓰지 않는다(그 단위는 이미 재검토 대상이다)
@@ -1126,9 +1161,24 @@ export async function propagateRevision(job: { unit_id: string; version: number;
         await audit(c, actor, 'review_requested', j.id, { ...req, propagated: true });
       }
     }
-    await audit(c, actor, 'propagated', u.id, { proposal_id: job.proposal_id, version: job.version, judged: judgments.length, flagged });
+    await audit(c, actor, 'propagated', u.id, { proposal_id: job.proposal_id, version: job.version, judged: judgments.length, flagged, withdrawn });
     return 'done';
   });
+}
+
+/**
+ * 단위가 현행에서 빠지면(폐기, 대체) 그 단위 때문에 붙은 재검토 요청을 거둔다. 현행이 아닌 단위와 어긋난다는 요청은 의미가 없고,
+ * 그대로 두면 아무것과도 어긋나지 않는 단위가 계속 stale로 보인다. 대체한 단위와 어긋나면 승인 때 그 단위가 새로 요청을 붙인다.
+ */
+async function withdrawRequestsFrom(c: Tx, id: string, actor: Actor, why: 'deprecated' | 'superseded'): Promise<void> {
+  const rows = (
+    await c.query<{ id: string; rq: ReviewRequest }>(
+      `WITH old AS (SELECT id, review_requested AS rq FROM units WHERE status = 'active' AND review_requested->>'by_unit' = $1 FOR UPDATE)
+       UPDATE units u SET review_requested = NULL FROM old WHERE u.id = old.id RETURNING u.id, old.rq`,
+      [id]
+    )
+  ).rows;
+  for (const r of rows) await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: id, proposal_id: r.rq.proposal_id, why });
 }
 
 /** 단위를 다른 단위로 대체한다. 새 버전과 이력을 남긴다. */
@@ -1139,6 +1189,7 @@ async function supersedeUnit(c: Tx, id: string, byId: string, proposalId: string
     [id, byId, actor]
   );
   if (!r.rows[0]) throw new LoreError('conflict', `supersede 대상이 현행이 아니다: ${id}`, '');
+  await withdrawRequestsFrom(c, id, actor, 'superseded');
   const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [id])).rows[0];
   await c.query('INSERT INTO unit_versions (unit_id, version, snapshot, proposal_id) VALUES ($1,$2,$3,$4)', [id, r.rows[0].version, snap, proposalId]);
   await audit(c, actor, 'supersede', id, { proposal_id: proposalId, superseded_by: byId, version: r.rows[0].version });
@@ -1210,6 +1261,7 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
         pr.action === 'update' && patch.reviewed_at === undefined ? (humanReview ? today : cur.reviewed_at) : base.reviewed_at ?? today,
         base.review_interval_days ?? null, JSON.stringify(base.links ?? []), extra, version, author, buildSearchText({ ...full, tags: full.tags ?? [] }), humanReview]
     );
+    if ((base.status ?? 'active') !== 'active' && cur.status === 'active') await withdrawRequestsFrom(c, unitId, reviewer, base.status === 'superseded' ? 'superseded' : 'deprecated');
   }
   const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [unitId])).rows[0];
   await c.query('INSERT INTO unit_versions (unit_id, version, snapshot, proposal_id) VALUES ($1,$2,$3,$4)', [unitId, version, snap, pr.id]);

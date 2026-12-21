@@ -104,8 +104,13 @@ export async function runOneJob(kinds?: string[]): Promise<boolean> {
     await db().query(
       `UPDATE jobs SET status = 'running', attempts = attempts + 1, updated_at = now()
         WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_after <= now() AND ($1::text[] IS NULL OR kind = ANY($1))
-                     -- 임베딩을 먼저 한다. 판정 작업(LLM)이 밀려 있어도 새 지식은 바로 의미 검색에 잡혀야 한다
-                     ORDER BY (kind <> 'embed'), id FOR UPDATE SKIP LOCKED LIMIT 1)
+                     -- 임베딩을 먼저 한다. 판정 작업(LLM)이 밀려 있어도 새 지식은 바로 의미 검색에 잡혀야 한다.
+                     -- 다음은 시행일에 맞춰야 하는 예약 대체, 그다음 사람이 반영한 변경의 판정(개정의 전파, 요청을 거둔 뒤의 재판정)이다.
+                     -- 가져오기는 단위마다 재판정(LLM 여러 번)을 남겨 수천 건이 쌓이는데, 그 뒤에 줄을 서면 몇 시간 동안
+                     -- 개정과 어긋나는 옛 사본이 아무 표시 없이 검색된다.
+                     ORDER BY CASE WHEN kind = 'embed' THEN 0 WHEN kind = 'supersede_at' THEN 1
+                                   WHEN kind = 'propagate' OR (kind = 'recheck' AND payload->>'after_withdraw' = 'true') THEN 2 ELSE 3 END, id
+                     FOR UPDATE SKIP LOCKED LIMIT 1)
         RETURNING id, kind, payload, attempts`,
       [kinds ?? null]
     )

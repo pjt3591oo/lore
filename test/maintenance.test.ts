@@ -105,3 +105,23 @@ test('연결 보고서는 기간 안의 요청을 클라이언트별로 묶는�
   assert.deepEqual(c!.protocol_versions, ['2025-11-25']);
   assert.equal(r.unauthorized, 1);
 });
+
+test('가져오기로 쌓인 재판정 작업보다 사람이 반영한 개정의 전파와 예약 대체를 먼저 한다', async () => {
+  // 수천 건을 가져오면 단위마다 재판정(LLM 여러 번)이 쌓인다. 그 뒤에 승인한 개정의 전파가 순서대로 기다리면,
+  // 몇 시간 동안 개정과 어긋나는 옛 사본이 아무 표시 없이 검색된다.
+  const add = (kind: string, tag: string, extra: Record<string, unknown> = {}) =>
+    q(`INSERT INTO jobs (kind, payload) VALUES ($1, $2)`, [kind, JSON.stringify({ unit_id: `ku_none_${tag}`, version: 1, proposal_id: null, tag, ...extra })]);
+  await add('recheck', 'import1');
+  await add('recheck', 'import2');
+  await add('recheck', 'withdraw', { after_withdraw: true });
+  await add('recheck', 'import3');
+  await add('propagate', 'revision');
+  await add('supersede_at', 'scheduled', { by: 'ku_none_new', from: '2000-01-01' });
+  const order: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    assert.equal(await runOneJob(['recheck', 'propagate', 'supersede_at']), true);
+    const done = await q(`SELECT payload->>'tag' t FROM jobs WHERE status = 'done' AND payload ? 'tag'`);
+    order.push(...done.map(r => r.t).filter(t => !order.includes(t)));
+  }
+  assert.deepEqual(order, ['scheduled', 'withdraw', 'revision', 'import1', 'import2', 'import3']);
+});

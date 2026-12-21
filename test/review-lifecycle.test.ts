@@ -187,10 +187,13 @@ test('요청이 한 칸이라 가려진 다른 모순은, 앞 요청을 거둘 �
   // F의 요청을 만든 단위를 폐기한다. 다른 단위와는 여전히 어긋나므로 F는 재검토 대상으로 남아야 한다.
   const dep = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'deprecate', target_id: first, reason: '폐지' } });
   assert.equal((await decide(dep.json.proposal_id, { decision: 'approve' })).status, 200);
-  // 다시 판정은 F와 어긋나는 현행 단위를 모두 이유에 적는다(앞 테스트의 25일 단위도 어긋난다)
+  // F와 other의 모순이 어느 한쪽의 요청으로 다시 드러나야 한다. first를 폐기하면 first가 붙인 요청이 F와 other에서
+  // 함께 거둬지고 둘 다 다시 판정되는데, 먼저 판정된 쪽이 상대를 적으면 나중 쪽은 이미 알려진 모순이라 건너뛴다.
   const req = await until(async () => {
-    const r = await requestOf(F);
-    return r && String(r.reason).includes(other) ? r : false;
+    const f = await requestOf(F);
+    if (f && String(f.reason).includes(other)) return f;
+    const o = await requestOf(other);
+    return o && String(o.reason).includes(F) ? o : false;
   });
   assert.equal(req.recheck, true);
   assert.ok(!String(req.reason).includes(first), '폐기된 단위는 이유에 없다');
@@ -298,4 +301,18 @@ test('다른 요청에 가려졌던 "기대는 단위가 사라짐"은, 그 요�
   const rq = await requestOf(C);
   assert.equal(rq?.by_unit, A, JSON.stringify(rq));
   assert.equal(rq.relation, 'depends_on');
+});
+
+test('대체하는 새 단위가 옛 단위를 links로 가리켜도, 자기 자신을 보라는 요청은 붙지 않는다', async () => {
+  const old = await make({ type: 'procedure', title: '분기 보고서 작성 절차', summary: '분기 보고서는 분기 말에 쓴다.', body: '분기 보고서는 분기 말 5일 안에 쓴다.' });
+  await embedded();
+  await idle();
+  const neu = await make({ type: 'procedure', title: '분기 보고서 작성 절차 개정', summary: '분기 보고서는 분기 말 7일 안에 쓴다.', body: '분기 보고서는 분기 말 7일 안에 쓴다. 이전 절차를 바탕으로 한다.', links: [{ rel: 'depends_on', target_id: old }] }, { supersede: [old] });
+  await idle();
+  assert.equal(await requestOf(neu), null, JSON.stringify(await requestOf(neu)));
+  // 나중에 다른 곳을 고쳐 승인해도 마찬가지다
+  const v = (await sql(`SELECT version FROM units WHERE id = $1`, [neu]))[0].version;
+  const u = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: neu, base_version: v, unit: { summary: '분기 보고서는 분기 말 일주일 안에 쓴다.' }, reason: '문구', sources: src } });
+  assert.equal((await decide(u.json.proposal_id, { decision: 'approve' })).status, 200);
+  assert.equal(await requestOf(neu), null);
 });

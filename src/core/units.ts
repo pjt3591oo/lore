@@ -388,6 +388,7 @@ export async function getUnit(p: Principal, id: string, version?: number): Promi
 
 const UNIT_ID = /ku_[0-9A-Z]{26}/g;
 const HIDDEN_REQUEST_REASON = '읽을 수 없는 단위와 어긋난다고 판정됐다. 그 단위를 읽을 수 있는 사람(도메인 소유자나 관리자)에게 확인을 요청한다.';
+const HIDDEN_DEPENDENCY_REASON = '이 단위가 기대던, 읽을 수 없는 단위가 폐기되거나 대체됐다. 그 단위를 읽을 수 있는 사람(도메인 소유자나 관리자)에게 확인을 요청한다.';
 
 /** 글에 적힌 단위 id 중 p가 읽을 수 없는 것(없는 단위 포함) */
 export async function unreadableIds(p: Principal, ids: string[], readable?: string[]): Promise<Set<string>> {
@@ -409,7 +410,8 @@ export async function maskReviewRequests<T extends { review_requested?: any }>(p
   return items.map(i => {
     const rq = i.review_requested;
     if (!rq || !idsOf(rq).some(id => hidden.has(id))) return i;
-    return { ...i, review_requested: { hidden: true, reason: HIDDEN_REQUEST_REASON, at: rq.at, ...(rq.relation ? { relation: rq.relation } : {}), ...(rq.recheck ? { recheck: true } : {}) } };
+    const reason = rq.relation === 'depends_on' ? HIDDEN_DEPENDENCY_REASON : HIDDEN_REQUEST_REASON;
+    return { ...i, review_requested: { hidden: true, reason, at: rq.at, ...(rq.relation ? { relation: rq.relation } : {}), ...(rq.recheck ? { recheck: true } : {}) } };
   });
 }
 

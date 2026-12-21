@@ -9,7 +9,7 @@ import pg from 'pg';
 import { TEST_DB, api, baseEnv, call, cli, issue, judgePrompt, mcpClient, resetDb, startServer } from './helpers.js';
 
 const port = 19850 + Math.floor(Math.random() * 30);
-let server: ChildProcess, llm: Server, emb: Server, sec: string, hr: string, staff: string;
+let server: ChildProcess, llm: Server, emb: Server, sec: string, hr: string, staff: string, both: string;
 let llmCalls = 0;
 const src = [{ title: '취업규칙', url: 'https://example.com/rules', checked_at: '2026-12-01' }];
 
@@ -82,6 +82,8 @@ before(async () => {
   hr = issue(env, 'people', 'read,propose');
   sec = issue(env, 'sec', 'read,propose');
   staff = issue(env, 'ito', 'read');
+  cli(env, 'user', 'set', 'kang', '--groups', 'people-team,security-team');
+  both = issue(env, 'kang', 'read,propose');
   server = await startServer(env);
 });
 after(() => {
@@ -146,4 +148,18 @@ test('읽기 제한 도메인의 개정이 다른 도메인 단위에 붙인 재
     leak('lore_search', await call(client, 'lore_search', { query: '사고 신고' }));
     await client.close();
   }
+});
+
+test('읽을 수 없는 단위에 기대던 것이 폐기된 요청은, 가려도 "기대던 단위가 사라졌다"로 안내한다', async () => {
+  const base = await make(sec, { type: 'rule', title: '보안 점검 주기', summary: '보안 점검은 분기마다 한다.', body: '보안 점검은 분기마다 한다.', domain: 'security', owner: 'security-team' });
+  // 두 도메인을 다 읽는 사람이 보안 규정에 기대는 인사 문서를 만든다
+  const dep = await make(both, { type: 'procedure', title: '점검 일정 공지', summary: '점검 일정은 인사팀이 공지한다.', body: '점검 일정은 인사팀이 사내 게시판에 공지한다.', domain: 'hr', owner: 'people-team', links: [{ rel: 'depends_on', target_id: base }] });
+  const d = await api(port, sec, '/proposals', { method: 'POST', body: { action: 'deprecate', target_id: base, reason: '폐지' } });
+  assert.equal((await api(port, sec, `/proposals/${d.json.proposal_id}/decision`, { method: 'POST', body: { decision: 'approve' } })).status, 200);
+  const unit = (await api(port, staff, `/units/${dep}`)).json.unit;
+  assert.equal(unit.review_requested.hidden, true);
+  assert.equal(unit.review_requested.relation, 'depends_on');
+  assert.doesNotMatch(unit.review_requested.reason, /어긋/);
+  assert.match(unit.review_requested.reason, /기대/);
+  assert.ok(!JSON.stringify(unit).includes(base));
 });

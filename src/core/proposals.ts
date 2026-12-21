@@ -1199,10 +1199,11 @@ async function flagDependents(c: Tx, id: string, actor: Actor, why: 'deprecated'
   const rows = (
     await c.query<{ id: string }>(
       `SELECT id FROM units
-        WHERE status = 'active' AND id <> $1 AND review_requested IS NULL
+        WHERE status = 'active' AND id <> $1 AND id IS DISTINCT FROM $3 AND review_requested IS NULL
           AND EXISTS (SELECT 1 FROM jsonb_array_elements(links) l WHERE l->>'target_id' = $1 AND l->>'rel' = ANY($2))
         ORDER BY id FOR UPDATE`,
-      [id, DEPENDENT_RELS]
+      // 대체한 새 단위가 옛 단위를 links로 가리키는 것(개정의 바탕)은 자기 자신을 보라는 요청이 되므로 뺀다
+      [id, DEPENDENT_RELS, byId ?? null]
     )
   ).rows;
   if (!rows.length) return;
@@ -1233,6 +1234,7 @@ async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: str
          JOIN units t ON t.id = l->>'target_id'
          LEFT JOIN units n ON n.id = t.superseded_by
         WHERE u.id = $1 AND u.status = 'active' AND u.review_requested IS NULL AND l->>'rel' = ANY($2) AND t.status <> 'active'
+          AND t.superseded_by IS DISTINCT FROM u.id
         ORDER BY t.id LIMIT 1`,
       [id, DEPENDENT_RELS]
     )

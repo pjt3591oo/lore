@@ -35,7 +35,7 @@ export function UnitDetail() {
           <article>
             <Flex gap="2" align="center" mb="2" wrap="wrap">
               <TypeBadge type={u.type} />
-              <StatusBadge status={u.status} stale={u.stale} />
+              <StatusBadge status={u.status} stale={u.stale} requested={!!u.review_requested} />
               <Text size="2" color="gray">
                 {u.domain}
               </Text>

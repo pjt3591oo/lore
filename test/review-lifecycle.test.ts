@@ -267,17 +267,23 @@ test('현행이 아닌 단위에 기대는 링크는, 승인 뒤에도 재검토
   assert.equal(rq?.by_unit, A, '폐기된 단위에 기대는 채로 반영됐다');
   assert.equal(rq.relation, 'depends_on');
 
-  // 링크는 그대로 두고 다른 곳만 고쳐 승인해도 요청은 남는다
+  // 소유자가 "지금 내용이 맞다"(빈 수정)로 확인하면 풀린다. 링크를 고칠 수 없는 사람(대상을 읽지 못하는 사람)도 풀 수 있어야 한다.
   const v = (await sql(`SELECT version FROM units WHERE id = $1`, [C]))[0].version;
-  const u = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: C, base_version: v, unit: { summary: '보안 교육은 교육 시스템에서 신청한다.' }, reason: '문구', sources: src } });
-  assert.equal((await decide(u.json.proposal_id, { decision: 'approve' })).status, 200);
-  assert.equal((await requestOf(C))?.by_unit, A, '링크가 여전히 폐기된 단위를 가리킨다');
+  const ok2 = await api(port, hr, `/units/${C}/edit`, { method: 'POST', body: { unit: {}, reason: '재검토: 지금 내용이 맞다', base_version: v } });
+  assert.equal(ok2.status, 200, JSON.stringify(ok2.json));
+  // 링크를 볼 수 있는 소유자의 확인은 "링크 대상이 현행이 아니다" 경고 때문에 검토 큐로 간다. 검토자가 승인한다.
+  if (ok2.json.status === 'pending') assert.equal((await decide(ok2.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
+  assert.equal(await requestOf(C), null, '확인한 요청이 다시 붙지 않는다');
 
-  // 기대는 관계가 아니면 related로 바꾸면 풀린다
-  const v2 = (await sql(`SELECT version FROM units WHERE id = $1`, [C]))[0].version;
-  const u2 = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: C, base_version: v2, unit: { links: [{ rel: 'related', target_id: A }] }, reason: '링크', sources: src } });
-  assert.equal((await decide(u2.json.proposal_id, { decision: 'approve' })).status, 200);
-  assert.equal(await requestOf(C), null);
+  // 확인한 뒤에는 다른 요청을 거둘 때(45차)도 같은 대상으로 다시 붙이지 않는다. 다른 단위가 새로 폐기되면 그것은 붙는다.
+  const B2 = await make({ type: 'rule', title: '사내 교육 시스템 이용 기준', summary: '교육은 사내 교육 시스템으로 신청한다.', body: '모든 교육은 사내 교육 시스템으로 신청한다.' });
+  const v3 = (await sql(`SELECT version FROM units WHERE id = $1`, [C]))[0].version;
+  const u3 = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: C, base_version: v3, unit: { links: [{ rel: 'depends_on', target_id: A }, { rel: 'depends_on', target_id: B2 }] }, reason: '링크', sources: src } });
+  assert.equal((await decide(u3.json.proposal_id, { decision: 'approve' })).status, 200);
+  assert.equal(await requestOf(C), null, 'A는 이미 확인했다');
+  const d2 = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'deprecate', target_id: B2, reason: '폐지' } });
+  assert.equal((await decide(d2.json.proposal_id, { decision: 'approve' })).status, 200);
+  assert.equal((await requestOf(C))?.by_unit, B2);
 });
 
 test('다른 요청에 가려졌던 "기대는 단위가 사라짐"은, 그 요청을 거둘 때 되살린다', async () => {

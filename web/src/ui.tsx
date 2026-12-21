@@ -99,14 +99,15 @@ export function TypeBadge({ type }: { type: string }) {
   );
 }
 
-export function StatusBadge({ status, stale }: { status: string; stale?: boolean }) {
+/** requested: 다른 단위의 변경으로 재검토 요청이 붙어 있다(없으면 재검토 기한이 지난 것) */
+export function StatusBadge({ status, stale, requested }: { status: string; stale?: boolean; requested?: boolean }) {
   return (
     <>
       <Badge color={STATUS_COLOR[status] ?? 'gray'} variant="soft" radius="full">
         {STATUS_LABEL[status] ?? status}
       </Badge>
       {stale && (
-        <Badge color="orange" variant="outline" radius="full" title="재검토 기한이 지났다">
+        <Badge color="orange" variant="outline" radius="full" title={requested ? '다른 단위의 변경으로 재검토가 요청됐다' : '재검토 기한이 지났다'}>
           재검토 필요
         </Badge>
       )}

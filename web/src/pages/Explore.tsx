@@ -201,7 +201,7 @@ function UnitList({ units }: { units: any[] }) {
                   <Text highContrast>{u.title}</Text>
                 </RLink>
               </Text>
-              {u.status && <StatusBadge status={u.status} stale={u.stale} />}
+              {u.status && <StatusBadge status={u.status} stale={u.stale} requested={!!u.review_requested} />}
               {!u.status && u.stale && <StatusBadge status="active" stale />}
               {u.in_effect === false && (
                 <Badge color="amber" variant="soft" title={`유효 기간 ${u.valid_from ?? ''} ~ ${u.valid_until ?? ''}`}>

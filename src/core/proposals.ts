@@ -1223,10 +1223,12 @@ async function flagDependents(c: Tx, id: string, actor: Actor, why: 'deprecated'
 
 /**
  * 반영된 현행 단위가 현행이 아닌 단위에 기대면(depends_on·part_of·example_of) 재검토 요청을 붙인다.
- * 제안을 받아 둔 사이 기대는 단위가 폐기·대체되면 승인 검사의 경고는 아무도 보지 못하고, 사람이 승인하면 붙어 있던
- * 요청도 풀려서, 링크가 사라진 단위를 가리키는데도 아무 표시가 없었다.
+ * 제안을 받아 둔 사이 기대는 단위가 폐기·대체되면 승인 검사의 경고는 아무도 보지 못하고 지나갔다.
+ * 다만 대상이 현행에서 빠진 뒤에 만든 제안을 사람이 반영했으면(예: "지금 내용이 맞다") 그 사람이 확인한 것으로 보고
+ * 다시 붙이지 않는다. 그러지 않으면 대상을 읽을 수 없어 링크를 고칠 수도 없는 소유자가 요청을 영영 풀지 못한다.
+ * reviewedAt: 지금 반영하는 제안이 사람의 검토면 그 제안을 만든 시각.
  */
-async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: string | null): Promise<void> {
+async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: string | null, reviewedAt?: string | Date): Promise<void> {
   const t = (
     await c.query<{ id: string; title: string; status: string; superseded_by: string | null; next_title: string | null }>(
       `SELECT t.id, t.title, t.status, t.superseded_by, n.title AS next_title
@@ -1235,8 +1237,13 @@ async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: str
          LEFT JOIN units n ON n.id = t.superseded_by
         WHERE u.id = $1 AND u.status = 'active' AND u.review_requested IS NULL AND l->>'rel' = ANY($2) AND t.status <> 'active'
           AND t.superseded_by IS DISTINCT FROM u.id
+          -- 대상이 현행에서 빠진 뒤에 사람이 이 단위를 검토해 반영한 적이 있으면 확인한 것이다
+          AND t.updated_at > GREATEST(
+                COALESCE($3::timestamptz, '-infinity'),
+                COALESCE((SELECT max(p.created_at) FROM unit_versions v JOIN proposals p ON p.id = v.proposal_id
+                           WHERE v.unit_id = u.id AND p.status = 'approved'), '-infinity'))
         ORDER BY t.id LIMIT 1`,
-      [id, DEPENDENT_RELS]
+      [id, DEPENDENT_RELS, reviewedAt ?? null]
     )
   ).rows[0];
   if (!t) return;
@@ -1368,7 +1375,7 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
       await withdrawDependencyRequests(c, unitId, reviewer, pr.id);
     }
   }
-  await flagRetiredLinks(c, unitId, reviewer, pr.id);
+  await flagRetiredLinks(c, unitId, reviewer, pr.id, reviewer.user !== AUTO_REVIEWER ? pr.created_at : undefined);
   const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [unitId])).rows[0];
   await c.query('INSERT INTO unit_versions (unit_id, version, snapshot, proposal_id) VALUES ($1,$2,$3,$4)', [unitId, version, snap, pr.id]);
   await audit(c, reviewer, 'apply', unitId, { proposal_id: pr.id, version });

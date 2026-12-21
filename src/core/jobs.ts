@@ -6,6 +6,7 @@ import { config } from '../config.js';
 import { applyScheduledSupersede, propagateRevision, recheckUnit } from './proposals.js';
 import { lookup } from 'node:dns/promises';
 import { BlockList } from 'node:net';
+import { zonedMidnight } from './util.js';
 
 // 출처 주소는 제안자가 적은 값이다. 서버가 대신 열어 보므로 서버 자신과 클라우드 메타데이터 주소는 열지 않는다.
 const neverFetch = new BlockList();
@@ -47,7 +48,9 @@ const handlers: Record<string, Handler> = {
 
   /** 앞날부터 시행되는 단위가 승인될 때 예약한 대체 */
   async supersede_at(payload: { unit_id: string; by: string; from: string; proposal_id: string | null }) {
-    if ((await applyScheduledSupersede(payload)) === 'later') await enqueue(null, 'supersede_at', payload, 3600_000);
+    // 시행일 전에 깨었으면(서버 시계 차이 등) 그날 0시까지 기다린다. 한 시간 넘게 남았으면 한 시간 뒤에 다시 본다.
+    if ((await applyScheduledSupersede(payload)) === 'later')
+      await enqueue(null, 'supersede_at', payload, Math.min(3600_000, Math.max(1000, zonedMidnight(payload.from) - Date.now() + 1000)));
   },
 
   /** 판정 없이 반영됐거나 한꺼번에 가져온 단위의 관계를 다시 판정한다. 판정 서버가 돌아올 때까지 미룬다. */

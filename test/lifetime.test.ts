@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import type { ChildProcess } from 'node:child_process';
 import pg from 'pg';
 import { api, baseEnv, cli, issue, resetDb, startServer, TEST_DB } from './helpers.js';
-import { localDate } from '../src/core/util.js';
+import { localDate, zonedMidnight } from '../src/core/util.js';
 import { isStale, validity } from '../src/core/units.js';
 import { STALE_LIST_LIMIT } from '../src/core/usage.js';
 
@@ -97,4 +97,12 @@ test('재검토 대상이 많아도 사용 화면에는 급한 것부터 앞쪽�
   assert.deepEqual(u.json.stale_units.slice(0, 3).map((x: any) => x.cause), ['requested', 'expired', 'due']);
   assert.equal(u.json.stale_units[2].review_due, '2021-04-02', '마지막 검토(2021-01-02) + 규칙 기본 주기 90일');
   for (const x of u.json.stale_units) assert.equal(isStale(x), true, `${x.title}은 isStale과 같은 규칙으로 골라야 한다`);
+});
+
+test('시간대의 하루가 시작하는 순간(서머타임 포함)', () => {
+  assert.equal(new Date(zonedMidnight('2026-12-22', 'Asia/Seoul')).toISOString(), '2026-12-21T15:00:00.000Z');
+  assert.equal(new Date(zonedMidnight('2026-07-01', 'Europe/London')).toISOString(), '2026-06-30T23:00:00.000Z');
+  assert.equal(new Date(zonedMidnight('2026-03-08', 'America/New_York')).toISOString(), '2026-03-08T05:00:00.000Z', '서머타임이 시작하는 날(2시)의 0시는 아직 표준시다');
+  assert.equal(new Date(zonedMidnight('2026-11-01', 'America/New_York')).toISOString(), '2026-11-01T04:00:00.000Z', '서머타임이 끝나는 날의 0시는 아직 서머타임이다');
+  assert.equal(new Date(zonedMidnight('2026-12-22', 'UTC')).toISOString(), '2026-12-22T00:00:00.000Z');
 });

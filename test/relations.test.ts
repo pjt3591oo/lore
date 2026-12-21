@@ -108,9 +108,14 @@ test('앞날부터 시행되는 개정으로 대체하면 기존 단위는 시�
     { date: rd.data.units[0].replaced_on?.date, id: rd.data.units[0].replaced_on?.id },
     { date: next, id: neu }
   );
-  const [job] = await sql(`SELECT payload, run_after > now() AS later FROM jobs WHERE kind = 'supersede_at' AND payload->>'unit_id' = $1`, [old]);
+  const [job] = await sql(
+    `SELECT payload, run_after > now() AS later, abs(extract(epoch FROM run_after - $2::timestamptz)) AS off FROM jobs WHERE kind = 'supersede_at' AND payload->>'unit_id' = $1`,
+    [old, `${next}T00:00:00+09:00`]
+  );
   assert.equal(job.payload.by, neu);
   assert.equal(job.later, true);
+  // 시행일 0시(서울)에 깨운다. UTC 0시에 깨우면 시행일 아침 9시까지 대체된 단위가 현행으로 남는다.
+  assert.ok(Number(job.off) < 5, `깨울 시각이 시행일 0시(서울)에서 ${job.off}초 어긋났다`);
 
   // 시행일이 왔다고 치고 작업을 돌린다
   await sql(`UPDATE units SET valid_until = '2020-01-01', valid_from = NULL WHERE id = $1`, [old]);

@@ -9,6 +9,19 @@ export function localDate(d: Date = new Date(), timeZone = config.timeZone): str
   return f.format(d);
 }
 
+/** 그 시간대에서 그 날(YYYY-MM-DD)이 시작하는 순간(epoch ms). 서머타임으로 시차가 바뀌는 날도 맞춘다. */
+export function zonedMidnight(date: string, timeZone = config.timeZone): number {
+  const utc = Date.parse(`${date}T00:00:00Z`);
+  const offset = (t: number) => {
+    const f = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const v = Object.fromEntries(f.formatToParts(new Date(t)).map(p => [p.type, p.value]));
+    return Date.UTC(+v.year!, +v.month! - 1, +v.day!, +v.hour!, +v.minute!, +v.second!) - t;
+  };
+  let t = utc - offset(utc);
+  t = utc - offset(t); // 그 순간의 시차로 한 번 더 맞춘다
+  return t;
+}
+
 /** 키 순서와 무관한 JSON 문자열. jsonb는 키 순서를 바꾸므로 비교에 이것을 쓴다. */
 export function stableJson(v: unknown): string {
   return JSON.stringify(v, (_k, val) =>

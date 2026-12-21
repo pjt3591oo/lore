@@ -8,7 +8,7 @@ import { actorOf, audit, enqueue } from './audit.js';
 import { isAdmin, loadDomains, ownsDomain, readableDomains, type DomainRow } from './access.js';
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
 import { buildSearchText, getUnit, unreadableIds, _internal } from './units.js';
-import { stableJson, cleanInput, localDate } from './util.js';
+import { stableJson, cleanInput, localDate, zonedMidnight } from './util.js';
 import { JUDGE_MAX_UNITS, judgeEnabled, judgeRelations, type Judgment } from './judge.js';
 import { proposeInputSchema, unitInputSchema, type ProposeInput, type UnitInput, type UnitPatch } from './schema.js';
 import { EXTRA_FIELDS, LoreError, type Actor, type Principal, type ReviewRequest, type Source, type Unit, type UnitExtra } from './types.js';
@@ -964,8 +964,8 @@ export async function enqueueScheduledSupersede(c: Tx | null, id: string, byId: 
   // 지금 돌고 있는 작업이 다시 예약할 때(force)는 자기 자신(running)을 세지 않는다
   const exists = !force && (await q.query(`SELECT 1 FROM jobs WHERE kind = 'supersede_at' AND status IN ('queued','running') AND payload->>'unit_id' = $1`, [id])).rows.length > 0;
   if (exists) return false;
-  // 시행일 0시(UTC)에 깨운다. 서버 시간대로 아직 그 날이 아니면 작업이 한 시간 뒤로 미룬다.
-  const delay = Math.max(0, Date.parse(`${from}T00:00:00Z`) - Date.now());
+  // 시행일 0시(LORE_TZ 기준)에 깨운다. 예전에는 UTC 0시에 깨워, 서울에서는 시행일 아침 9시까지 대체된 단위가 현행으로 남았다.
+  const delay = Math.max(0, zonedMidnight(from) - Date.now());
   await enqueue(c, 'supersede_at', { unit_id: id, by: byId, from, proposal_id: proposalId }, delay);
   return true;
 }

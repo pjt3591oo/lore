@@ -169,3 +169,32 @@ test('시행일에 대체가 예약된 단위는 내보내고 다시 가져와�
   assert.match(out, /예약 대체 1건을 되살렸다/, out);
   assert.deepEqual(await jobs(), [{ by: NEW, from: `${y}-03-01` }]);
 });
+
+test('재검토 요청(알려진 모순)은 내보내고 다시 가져와도 남는다', async () => {
+  const P = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FB1';
+  const Q = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FB2';
+  const d = tmp('lore-rq-');
+  mkdirSync(join(d, 'hr'), { recursive: true });
+  writeFileSync(join(d, 'hr', 'p.md'), `---\nid: ${P}\ntype: rule\ntitle: 야간 근무 수당 기준\nsummary: 야간 근무는 1.5배를 준다.\ndomain: hr\nowner: people-team\n---\n\n야간 근무 수당은 통상임금의 1.5배다.\n`);
+  writeFileSync(join(d, 'hr', 'q.md'), `---\nid: ${Q}\ntype: procedure\ntitle: 야간 근무 신청 안내\nsummary: 야간 근무는 1.3배를 받는다.\ndomain: hr\nowner: people-team\n---\n\n야간 근무를 신청하면 통상임금의 1.3배를 받는다.\n`);
+  run('import', d);
+  const rq = { by_unit: P, proposal_id: 'pr_01ARZ3NDEKTSV4RRFFQ69G5FB3', reason: '수당 배율이 1.5배와 1.3배로 다르다.', at: '2026-12-20T00:00:00.000Z' };
+  await sql(`UPDATE units SET review_requested = $2 WHERE id = $1`, [Q, JSON.stringify(rq)]);
+
+  const ex = tmp('lore-rq-ex-');
+  run('export', ex);
+  assert.match(readFileSync(join(ex, 'hr', `${Q}.md`), 'utf8'), new RegExp(`review_requested:(\\n  .*)*\\n  by_unit: ${P}`));
+  assert.doesNotMatch(readFileSync(join(ex, 'hr', `${P}.md`), 'utf8'), /review_requested/);
+
+  // 같은 DB에 다시 가져와도 요청이 그대로다(겹치거나 지워지지 않는다)
+  run('import', ex);
+  assert.deepEqual((await sql(`SELECT review_requested FROM units WHERE id = $1`, [Q]))[0].review_requested, rq);
+
+  // 새 DB로 옮기면 요청을 되살린다
+  await resetDb();
+  setup();
+  const out = run('import', ex);
+  assert.match(out, /재검토 요청 1건을 되살렸다/, out);
+  assert.deepEqual((await sql(`SELECT review_requested FROM units WHERE id = $1`, [Q]))[0].review_requested, rq);
+  assert.equal((await sql(`SELECT review_requested FROM units WHERE id = $1`, [P]))[0].review_requested, null);
+});

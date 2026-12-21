@@ -106,9 +106,11 @@ async function importDir(dir: string, defaultOwner?: string) {
   let deferred: { unit: Record<string, any>; file: string; error: string }[] = [];
   /** 내보낸 파일에 적힌 예약 대체. 모든 단위를 넣은 뒤 되살린다. */
   const schedules: { file: string; unitId?: string; by: string; date: string }[] = [];
+  /** 내보낸 파일에 적힌 재검토 요청. 모든 단위를 넣은 뒤 되살린다(가져오며 반영하면 요청이 지워진다). */
+  const requests: { file: string; unitId: string; rq: Record<string, any> }[] = [];
 
   const submit = async (raw: Record<string, any>, file: string) => {
-    const { replaced_on: replacedOn, ...unit } = raw;
+    const { replaced_on: replacedOn, review_requested: reviewRequested, ...unit } = raw;
     try {
       const sources = unit.sources?.length ? unit.sources : [{ title: '가져온 파일', url: `file:///${relative(dir, file).replace(/\\/g, '/')}`, checked_at: today }];
       const existing = unit.id ? await getUnit(SYSTEM, unit.id) : await findExisting(unit);
@@ -122,6 +124,7 @@ async function importDir(dir: string, defaultOwner?: string) {
         const same = Object.entries(fields).every(([k, v]) => v === undefined || stableJson(norm(k, v)) === stableJson(norm(k, (existing as any)[k])));
         if (same) {
           unchanged++;
+          if (reviewRequested?.by_unit) requests.push({ file, unitId: existing.id, rq: reviewRequested });
           if (replacedOn?.id && replacedOn?.date) schedules.push({ file, unitId: existing.id, by: String(replacedOn.id), date: String(replacedOn.date instanceof Date ? replacedOn.date.toISOString().slice(0, 10) : replacedOn.date) });
           return;
         }
@@ -136,6 +139,7 @@ async function importDir(dir: string, defaultOwner?: string) {
       const recheck = typeof unit.id !== 'string';
       const applied = r.status === 'pending' ? await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import', acknowledge_conflicts: true, restore: true, unit_id: keepId, recheck }) : undefined;
       if (recheck && applied?.unit_id && judgeEnabled()) rechecks++;
+      if (reviewRequested?.by_unit && (existing?.id ?? applied?.unit_id)) requests.push({ file, unitId: (existing?.id ?? applied?.unit_id)!, rq: reviewRequested });
       if (replacedOn?.id && replacedOn?.date) schedules.push({ file, unitId: existing?.id ?? applied?.unit_id ?? undefined, by: String(replacedOn.id), date: String(replacedOn.date instanceof Date ? replacedOn.date.toISOString().slice(0, 10) : replacedOn.date) });
       const similar = [...r.checks.duplicates, ...r.checks.conflicts];
       if (!existing && !keepId && similar.length) similarNotes.push(`${file}: 비슷한 기존 단위가 있다(${similar.join(', ')})`);
@@ -234,6 +238,21 @@ async function importDir(dir: string, defaultOwner?: string) {
     if (await enqueueScheduledSupersede(null, unitId, s.by, s.date, null)) rescheduled++;
   }
   if (rescheduled) console.log(`예약 대체 ${rescheduled}건을 되살렸다`);
+  let restoredRequests = 0;
+  for (const r of requests) {
+    const rq = { ...r.rq, at: r.rq.at instanceof Date ? r.rq.at.toISOString() : String(r.rq.at ?? new Date().toISOString()) };
+    // 요청을 만든 단위가 현행일 때만 되살린다(폐기·대체됐으면 37차 규칙대로 요청은 의미가 없다)
+    const res = await db().query(
+      `UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND review_requested IS NULL
+          AND EXISTS (SELECT 1 FROM units b WHERE b.id = $3 AND b.status = 'active') RETURNING id`,
+      [r.unitId, JSON.stringify(rq), String(r.rq.by_unit)]
+    );
+    if (res.rowCount) {
+      restoredRequests++;
+      await audit(null, { kind: 'system', user: null } as any, 'review_requested', r.unitId, { ...rq, restored: true });
+    }
+  }
+  if (restoredRequests) console.log(`재검토 요청 ${restoredRequests}건을 되살렸다`);
   // 임베딩만 여기서 만든다. 다시 판정(recheck)은 단위마다 LLM을 불러 오래 걸리므로 서버의 작업자가 이어서 한다.
   await drainJobs(100_000, ['embed']);
   console.log(`가져오기: 신규 ${created}, 수정 ${updated}, 변경 없음 ${unchanged}, 문제 ${problems.length}`);
@@ -254,7 +273,9 @@ function unitFrontmatter(u: Unit, replacedOn?: { id: string; date: string }): Re
     valid_until: u.valid_until ?? undefined, reviewed_at: u.reviewed_at, review_interval_days: u.review_interval_days ?? undefined,
     links: u.links.length ? u.links : undefined, version: u.version,
     // 시행일에 대체가 예약돼 있으면 함께 적는다. 다시 가져오면 예약도 되살린다.
-    replaced_on: replacedOn
+    replaced_on: replacedOn,
+    // 재검토 요청(알려진 모순)도 적는다. 빠지면 백업에서 되살린 DB에서 모순이 아무 표시 없이 현행으로 남는다.
+    review_requested: u.status === 'active' && u.review_requested ? u.review_requested : undefined
   };
   for (const k of EXTRA_FIELDS[u.type]) if ((u as any)[k] !== undefined) fm[k] = (u as any)[k];
   for (const k of Object.keys(fm)) if (fm[k] === undefined) delete fm[k];

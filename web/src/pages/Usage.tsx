@@ -107,7 +107,7 @@ export function Usage() {
               </Box>
               <Box>
                 <SectionTitle>
-                  재검토 기한이 지난 단위{d.stale_total > d.stale_units.length && <Muted size="1"> (급한 {d.stale_units.length}개, 전체 {d.stale_total}개)</Muted>}
+                  재검토가 필요한 단위{d.stale_total > d.stale_units.length && <Muted size="1"> (급한 {d.stale_units.length}개, 전체 {d.stale_total}개)</Muted>}
                 </SectionTitle>
                 <Table.Root variant="surface" size="1">
                   <Table.Body>
@@ -122,7 +122,15 @@ export function Usage() {
                           <Muted size="1">{t.owner}</Muted>
                         </Table.Cell>
                         <Table.Cell>
-                          <Muted size="1">검토 {t.reviewed_at}</Muted>
+                          <Muted size="1">
+                            {t.cause === 'requested'
+                              ? t.review_requested?.relation === 'depends_on'
+                                ? '기대던 단위가 바뀌어 재검토 요청'
+                                : '다른 단위의 변경으로 재검토 요청'
+                              : t.cause === 'expired'
+                                ? `유효 기간 ${t.valid_until}에 끝남`
+                                : `재검토 기한 ${t.review_due} 지남`}
+                          </Muted>
                         </Table.Cell>
                       </Table.Row>
                     ))}

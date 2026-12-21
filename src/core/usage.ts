@@ -85,7 +85,18 @@ export async function usageSummary(p: Principal, days = 30) {
          GROUP BY 1,2,3 ORDER BY n DESC`, [String(days)])
   ]);
   const staleTotal = staleRows[0]?.total ?? 0;
-  const stale = await maskReviewRequests(p, staleRows.map(({ total: _t, review_due: _d, ...r }) => r), readable);
+  // 왜 목록에 올랐는지(cause): 다른 단위의 변경으로 재검토 요청이 붙었다(requested), 유효 기간이 끝났다(expired), 재검토 기한이 지났다(due).
+  // 셋 다 '재검토 필요'로 보이지만 할 일이 다르다. 어제 검토한 단위가 '기한이 지난 단위'로 보이면 무엇을 해야 할지 모른다.
+  const today = localDate();
+  const stale = await maskReviewRequests(
+    p,
+    staleRows.map(({ total: _t, ...r }) => ({
+      ...r,
+      review_requested: r.review_requested,
+      cause: r.review_requested ? ('requested' as const) : r.valid_until && r.valid_until < today ? ('expired' as const) : ('due' as const)
+    })),
+    readable
+  );
   return { days, by_tool: byTool, by_client: byClient, zero_result_queries: zero, top_units: topUnits, stale_units: stale, stale_total: staleTotal, recent_calls: recent, skill_usage: skillUse };
 }
 

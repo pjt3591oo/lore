@@ -93,5 +93,8 @@ test('재검토 대상이 많아도 사용 화면에는 급한 것부터 앞쪽�
   assert.equal(u.json.stale_units[0].title, '오래된 규정 250');
   assert.equal(u.json.stale_units[1].title, '2020년 재택근무 한시 규정', '유효 기간이 가장 먼저 끝난 단위가 다음이다');
   assert.equal(u.json.stale_units[2].title, '오래된 규정 1');
+  // 왜 올랐는지 함께 준다(화면이 원인별로 다르게 안내한다)
+  assert.deepEqual(u.json.stale_units.slice(0, 3).map((x: any) => x.cause), ['requested', 'expired', 'due']);
+  assert.equal(u.json.stale_units[2].review_due, '2021-04-02', '마지막 검토(2021-01-02) + 규칙 기본 주기 90일');
   for (const x of u.json.stale_units) assert.equal(isStale(x), true, `${x.title}은 isStale과 같은 규칙으로 골라야 한다`);
 });

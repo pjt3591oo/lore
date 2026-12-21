@@ -156,7 +156,7 @@ export async function judgeRelations(candidate: JudgeUnit, existing: (JudgeUnit 
     ...units.map(u => `# 기존 단위\n<unit-${nonce} id="${u.id}">\n${render(u, excerpt(u.body, about, perUnit))}\n</unit-${nonce}>`),
     `# 출력\n기존 단위(<unit-${nonce}> 태그 ${units.length}개)마다 판정을 JSON으로 낸다. reason은 한국어로만 쓴다.`
   ].join('\n\n');
-  try {
+  const ask = async () => {
     const res = await fetch(`${config.llmUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...(config.llmApiKey ? { authorization: `Bearer ${config.llmApiKey}` } : {}) },
@@ -165,6 +165,8 @@ export async function judgeRelations(candidate: JudgeUnit, existing: (JudgeUnit 
         temperature: 0,
         max_tokens: 4000,
         response_format: { type: 'json_object' },
+        // 추론(thinking) 모델의 추론을 끈다(llama.cpp·vLLM 계열의 chat_template_kwargs). 판정이 2~3배 빨라진다.
+        ...(config.llmThinking ? {} : { chat_template_kwargs: { enable_thinking: false } }),
         messages: [
           { role: 'system', content: SYSTEM },
           { role: 'user', content: user }
@@ -172,11 +174,37 @@ export async function judgeRelations(candidate: JudgeUnit, existing: (JudgeUnit 
       }),
       signal: AbortSignal.timeout(config.llmTimeoutMs)
     });
-    if (!res.ok) throw new Error(`${res.status} ${(await res.text()).slice(0, 200)}`);
-    const json = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-    return parseJudgments(json.choices?.[0]?.message?.content ?? '', units.map(u => u.id)).map(j => ({ ...j, reason: cleanReason(j.reason, user) }));
+    if (!res.ok) throw new BadOutput(`${res.status} ${(await res.text()).slice(0, 200)}`, res.status === 502 || res.status === 503);
+    const json = (await res.json()) as { choices?: { message?: { content?: string }; finish_reason?: string }[] };
+    const choice = json.choices?.[0];
+    try {
+      return parseJudgments(choice?.message?.content ?? '', units.map(u => u.id)).map(j => ({ ...j, reason: cleanReason(j.reason, user) }));
+    } catch (e) {
+      throw new BadOutput(`${(e as Error).message}${choice?.finish_reason === 'length' ? ' (max_tokens에서 잘림)' : ''}`, true);
+    }
+  };
+  const t0 = Date.now();
+  try {
+    return await ask();
   } catch (e) {
+    // 모델이 형식이 깨진 JSON을 내거나 출력이 잘리는 일은 같은 요청에서도 가끔만 일어난다. 한 번 더 묻는다.
+    // 시간 초과·연결 실패는 다시 물어도 같으므로(기다림만 두 배) 바로 유사도 판정으로 넘어간다.
+    if (e instanceof BadOutput && e.retry && Date.now() - t0 < config.llmTimeoutMs / 2) {
+      console.error('[judge] unusable output, retrying once:', e.message);
+      try {
+        return await ask();
+      } catch (e2) {
+        e = e2;
+      }
+    }
     console.error('[judge] failed, using similarity only:', (e as Error).message);
     return undefined;
+  }
+}
+
+/** 판정 서버가 답했지만 쓸 수 없는 출력. retry: 다시 물으면 나아질 수 있다 */
+class BadOutput extends Error {
+  constructor(message: string, readonly retry: boolean) {
+    super(message);
   }
 }

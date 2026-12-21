@@ -26,6 +26,8 @@ export const config = {
   llmModel: env.LORE_LLM_MODEL ?? 'qwen4-35b-a3b-compact',
   llmApiKey: env.LORE_LLM_API_KEY ?? '',
   llmTimeoutMs: Number(env.LORE_LLM_TIMEOUT_MS ?? 60_000),
+  /** off면 추론(thinking) 모델의 추론을 끄고 판정한다 */
+  llmThinking: (env.LORE_LLM_THINKING ?? 'on').toLowerCase() !== 'off',
 
   /** 날짜(유효 기간, 재검토일, 오늘)를 셀 시간대. 회사가 쓰는 달력의 날짜와 맞춘다. */
   timeZone: env.LORE_TZ || 'Asia/Seoul',

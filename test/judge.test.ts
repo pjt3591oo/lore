@@ -15,6 +15,8 @@ let server: ChildProcess;
 let hr: Client;
 let hrTok: string;
 const asked: string[] = [];
+const brokeOnce = new Set<string>();
+const judgeCalls = (marker: string) => asked.filter(u => u.includes(marker)).length;
 const src = [{ title: '공지', url: 'https://example.com/notice', checked_at: '2026-12-19' }];
 
 /** 기존 단위 본문에 15,000원이 있으면 모순, 그 밖에는 관련(모순 없음)으로 답한다. 새 내용에 'LLM장애'가 있으면 500 */
@@ -27,6 +29,17 @@ function fakeLlm(): Server {
       asked.push(user);
       if (user.includes('LLM장애')) {
         res.writeHead(500).end('boom');
+        return;
+      }
+      // 첫 요청만 형식이 깨진 JSON(llama.cpp 계열의 structured_output_failed)이나 max_tokens에서 잘린 출력을 낸다
+      const once = ['LLM한번깨짐', 'LLM한번잘림'].find(m => user.includes(m) && !brokeOnce.has(m));
+      if (once) {
+        brokeOnce.add(once);
+        if (once === 'LLM한번깨짐') {
+          res.writeHead(502, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { type: 'structured_output_failed', message: "model did not return valid JSON: Expecting ',' delimiter" } }));
+        } else {
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ finish_reason: 'length', message: { content: '{"judgments":[{"id":"ku_' } }] }));
+        }
         return;
       }
       if (user.includes('LLM지연')) return void setTimeout(() => res.writeHead(200).end('{}'), 4000); // 제한 시간(1.5초)을 넘긴다
@@ -151,6 +164,26 @@ describe('LLM 모순 판정', () => {
     assert.equal(junk.data.status, 'pending');
     assert.ok(!JSON.stringify(junk.data.checks).includes('ku_없는단위'), '모르는 id의 판정은 버린다');
     assert.ok([...junk.data.checks.duplicates, ...junk.data.checks.conflicts].includes(existing.id));
+  });
+
+  test('판정 출력이 한 번 깨지거나 잘리면 한 번 더 물어 판정을 잃지 않는다', async () => {
+    for (const marker of ['LLM한번깨짐', 'LLM한번잘림']) {
+      const p = await call(hr, 'lore_propose', {
+        action: 'create',
+        unit: { type: 'rule', title: `야근 저녁 식대 한도 ${marker}`, summary: `${marker} 야근 저녁 식대는 20,000원까지다.`, body: `${marker}. 야근하면 저녁 식대를 20,000원까지 쓴다.`, domain: 'hr', owner: 'people-team' },
+        reason: '규칙 추가', sources: src
+      });
+      assert.ok(p.data.checks.judgments?.some((j: any) => j.relation === 'contradicts'), `${marker}: ${JSON.stringify(p.data.checks)}`);
+      assert.equal(judgeCalls(marker), 2, '한 번만 다시 묻는다');
+    }
+    // 서버 오류(500)와 시간 초과는 다시 묻지 않는다(기다림만 늘어난다)
+    const before = judgeCalls('LLM장애');
+    await call(hr, 'lore_propose', {
+      action: 'create',
+      unit: { type: 'rule', title: '야근 택시비 기준', summary: 'LLM장애 야근 택시비는 실비로 준다.', body: 'LLM장애. 밤 11시 이후 퇴근하면 택시비를 실비로 준다.', domain: 'hr', owner: 'people-team' },
+      reason: '규칙 추가', sources: src
+    });
+    assert.equal(judgeCalls('LLM장애') - before, 1);
   });
 
   test('판정 호출이 실패하면 유사도 후보를 그대로 쓴다', async () => {

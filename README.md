@@ -115,6 +115,7 @@ docker compose --profile app up -d --build
 | `LORE_EMBED_URL`, `LORE_EMBED_MODEL` | `http://localhost:11434`, `bge-m3` | 임베딩 서버. `none`이면 키워드 검색만 |
 | `LORE_LLM_URL`, `LORE_LLM_MODEL` | (없음), `qwen4-35b-a3b-compact` | 모순 판정 LLM(OpenAI 호환 `/v1/chat/completions`). 비우면 제목·임베딩 유사도로만 중복·충돌 후보를 찾는다 |
 | `LORE_LLM_API_KEY`, `LORE_LLM_TIMEOUT_MS` | (없음), `60000` | LLM 서버가 키를 요구할 때의 키, 판정 호출 제한 시간 |
+| `LORE_LLM_THINKING` | `on` | `off`면 추론(thinking) 모델의 추론을 끄고 판정한다(`chat_template_kwargs.enable_thinking=false`, llama.cpp·vLLM 계열). qwen4-35B-A3B로 판정 평가 세트의 정확도는 같고(0.94) 2.5배 빠르다. 단위 8개를 한 번에 판정할 때 출력의 70%가 추론이라 제안 접수가 6~25초 걸린다 |
 | `LORE_TZ` | `Asia/Seoul` | 유효 기간, 재검토일, 오늘 날짜를 셀 시간대 |
 | `LORE_MAX_BODY_MB` | `24` | `/mcp`, `/api` 요청 본문 크기 제한. 넘으면 413 |
 | `LORE_MAX_PENDING_PER_USER` | `50` | 한 사용자가 검토 대기로 쌓을 수 있는 제안 수. 넘으면 `rate_limited` |

@@ -2,6 +2,7 @@
 import { db } from '../db.js';
 import { isAdmin, readableDomains } from './access.js';
 import { localDate } from './util.js';
+import { maskReviewRequests } from './units.js';
 import { DEFAULT_REVIEW_INTERVAL, type Principal } from './types.js';
 
 /** 재검토 목록에 싣는 최대 개수. 기한이 많이 지난 것부터 싣고 전체 수는 따로 준다. */
@@ -84,7 +85,7 @@ export async function usageSummary(p: Principal, days = 30) {
          GROUP BY 1,2,3 ORDER BY n DESC`, [String(days)])
   ]);
   const staleTotal = staleRows[0]?.total ?? 0;
-  const stale = staleRows.map(({ total: _t, review_due: _d, ...r }) => r);
+  const stale = await maskReviewRequests(p, staleRows.map(({ total: _t, review_due: _d, ...r }) => r), readable);
   return { days, by_tool: byTool, by_client: byClient, zero_result_queries: zero, top_units: topUnits, stale_units: stale, stale_total: staleTotal, recent_calls: recent, skill_usage: skillUse };
 }
 

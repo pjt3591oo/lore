@@ -348,7 +348,7 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
       updated_at: new Date(r.updated_at).toISOString()
     };
   });
-  return { results, next_cursor: offset + limit < ranked.length ? encodeCursor(offset + limit) : null, mode };
+  return { results: await maskReviewRequests(p, results, readable), next_cursor: offset + limit < ranked.length ? encodeCursor(offset + limit) : null, mode };
 }
 
 // ───────────── 본문 ─────────────
@@ -382,7 +382,35 @@ export async function getUnit(p: Principal, id: string, version?: number): Promi
     if (!snap || !readable.includes(snap.snapshot.domain)) return undefined;
     return hideUnreadableLinks(p, rowToUnit({ ...snap.snapshot }, eff.get(snap.snapshot.domain) ?? ['all']), readable);
   }
-  return hideUnreadableLinks(p, rowToUnit(row, eff.get(row.domain)!), readable);
+  const [u] = await maskReviewRequests(p, [rowToUnit(row, eff.get(row.domain)!)], readable);
+  return hideUnreadableLinks(p, u!, readable);
+}
+
+const UNIT_ID = /ku_[0-9A-Z]{26}/g;
+const HIDDEN_REQUEST_REASON = '읽을 수 없는 단위와 어긋난다고 판정됐다. 그 단위를 읽을 수 있는 사람(도메인 소유자나 관리자)에게 확인을 요청한다.';
+
+/** 글에 적힌 단위 id 중 p가 읽을 수 없는 것(없는 단위 포함) */
+export async function unreadableIds(p: Principal, ids: string[], readable?: string[]): Promise<Set<string>> {
+  const uniq = [...new Set(ids)];
+  if (p.auth === 'system' || !uniq.length) return new Set();
+  const r = readable ?? (await readableDomains(p));
+  const ok = new Set((await db().query<{ id: string }>('SELECT id FROM units WHERE id = ANY($1) AND domain = ANY($2)', [uniq, r])).rows.map(x => x.id));
+  return new Set(uniq.filter(id => !ok.has(id)));
+}
+
+/**
+ * 재검토 요청은 다른 단위(by_unit)의 내용으로 만든 판정 이유를 담는다. 그 단위나 이유에 적힌 단위를 p가 읽을 수 없으면
+ * 요청이 있다는 것(stale)만 남기고 이유와 id를 가린다. 그러지 않으면 읽기 제한 도메인의 내용이 요청을 타고 새어 나간다.
+ */
+export async function maskReviewRequests<T extends { review_requested?: any }>(p: Principal, items: T[], readable?: string[]): Promise<T[]> {
+  const idsOf = (rq: any): string[] => (rq ? [rq.by_unit, ...(String(rq.reason ?? '').match(UNIT_ID) ?? [])].filter(Boolean) : []);
+  const hidden = await unreadableIds(p, items.flatMap(i => idsOf(i.review_requested)), readable);
+  if (!hidden.size) return items;
+  return items.map(i => {
+    const rq = i.review_requested;
+    if (!rq || !idsOf(rq).some(id => hidden.has(id))) return i;
+    return { ...i, review_requested: { hidden: true, reason: HIDDEN_REQUEST_REASON, at: rq.at, ...(rq.relation ? { relation: rq.relation } : {}), ...(rq.recheck ? { recheck: true } : {}) } };
+  });
 }
 
 /** 읽을 수 없는 단위를 가리키는 링크는 뺀다. 읽을 수 없는 단위는 id도 드러내지 않는다(검색·읽기와 같은 규칙). */

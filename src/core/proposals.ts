@@ -7,7 +7,7 @@ import { config } from '../config.js';
 import { actorOf, audit, enqueue } from './audit.js';
 import { isAdmin, loadDomains, ownsDomain, readableDomains, type DomainRow } from './access.js';
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
-import { buildSearchText, getUnit, _internal } from './units.js';
+import { buildSearchText, getUnit, unreadableIds, _internal } from './units.js';
 import { stableJson, cleanInput, localDate } from './util.js';
 import { JUDGE_MAX_UNITS, judgeEnabled, judgeRelations, type Judgment } from './judge.js';
 import { proposeInputSchema, unitInputSchema, type ProposeInput, type UnitInput, type UnitPatch } from './schema.js';
@@ -1287,8 +1287,12 @@ export async function unitHistory(p: Principal, id: string) {
     if (v.proposal_id) hiddenProposals.add(v.proposal_id);
     return { ...v, snapshot: null, reason: null, redacted: true };
   });
-  const audits = (
+  const rows = (
     await db().query(`SELECT at, actor, action, target, detail FROM audit_log WHERE target = $1 OR target IN (SELECT proposal_id FROM unit_versions WHERE unit_id = $1) ORDER BY at`, [id])
-  ).rows.map(a => (hiddenProposals.has(a.target) ? { ...a, detail: {}, redacted: true } : a));
+  ).rows;
+  // 감사 기록에는 다른 단위의 id와 판정 이유(재검토 요청, 전파)가 남는다. 읽을 수 없는 단위가 적힌 기록은 내용을 가린다.
+  const idsIn = (d: unknown) => JSON.stringify(d ?? {}).match(/ku_[0-9A-Z]{26}/g) ?? [];
+  const hidden = await unreadableIds(p, rows.flatMap(a => idsIn(a.detail)), readable);
+  const audits = rows.map(a => (hiddenProposals.has(a.target) || idsIn(a.detail).some(x => hidden.has(x)) ? { ...a, detail: {}, redacted: true } : a));
   return { versions: shown, audit: audits };
 }

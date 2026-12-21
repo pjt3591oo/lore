@@ -109,7 +109,7 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
     'lore_search',
     {
       title: '지식 검색',
-      description: `질의로 지식 단위를 찾는다. 결과에는 요약만 싣는다. 본문은 lore_read로 읽는다. 기본은 active 상태만, limit 기본 10·최대 ${SEARCH_MAX_LIMIT}. 유효 기간이 있는 단위는 valid_from·valid_until과 in_effect(오늘 시행 중인지)가 붙는다. 같은 주제가 여럿이면 in_effect가 true인 쪽을 답한다.`,
+      description: `질의로 지식 단위를 찾는다. 결과에는 요약만 싣는다. 본문은 lore_read로 읽는다. 기본은 active 상태만, limit 기본 10·최대 ${SEARCH_MAX_LIMIT}. 유효 기간이 있는 단위는 valid_from·valid_until과 in_effect(오늘 시행 중인지)가 붙는다. 같은 주제가 여럿이면 in_effect가 true인 쪽을 답한다. review_requested가 붙은 단위는 다른 단위의 변경과 어긋난다고 판정된 것이니 by_unit을 함께 읽는다.`,
       inputSchema: z.object({
         query: z.string().min(1).max(1000).describe('찾을 내용. 문장이나 키워드'),
         type: z.enum(UNIT_TYPES).optional(),

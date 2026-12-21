@@ -85,6 +85,8 @@ describe('1단계: 읽기 코어', () => {
     const g = await call(alice, 'lore_guide');
     const paths = g.data.domains.map((d: { path: string }) => d.path);
     assert.ok(paths.includes('hr') && !paths.includes('security'));
+    // 재검토 요청이 붙은 단위(다른 단위의 개정과 어긋남)로 답할 때 바뀐 단위(by_unit)를 함께 읽으라고 안내한다
+    assert.ok(g.data.rules.some((r: string) => r.includes('review_requested') && r.includes('by_unit')), JSON.stringify(g.data.rules));
     const gb = await call(bob, 'lore_guide');
     assert.ok(gb.data.domains.some((d: { path: string }) => d.path === 'security'));
 

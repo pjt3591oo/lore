@@ -322,3 +322,25 @@ test('대체하는 새 단위가 옛 단위를 links로 가리켜도, 자기 자
   assert.equal((await decide(u.json.proposal_id, { decision: 'approve' })).status, 200);
   assert.equal(await requestOf(neu), null);
 });
+
+test('판정한 뒤 그 단위가 이미 고쳐졌으면, 옛 내용으로 내린 판정으로 재검토 요청을 붙이지 않는다', async () => {
+  const P = await make({ type: 'rule', title: '배우자 출산 휴가 최대 일수', summary: '배우자 출산 휴가는 최대 10일이다.', body: '배우자 출산 휴가는 최대 10일이다.' });
+  const Q = await make({ type: 'procedure', title: '배우자 출산 휴가 신청', summary: '배우자 출산 휴가는 최대 10일까지 신청한다.', body: '배우자 출산 휴가는 최대 10일까지 신청한다.' });
+  await embedded();
+  await idle();
+  // P를 20일로 고치는 제안을 받는다. 제안 검사가 Q와 어긋난다고 판정해 둔다.
+  const vp = (await sql(`SELECT version FROM units WHERE id = $1`, [P]))[0].version;
+  const u = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: P, base_version: vp, unit: { summary: '배우자 출산 휴가는 최대 20일이다.', body: '배우자 출산 휴가는 최대 20일이다.' }, reason: '법 개정', sources: src } });
+  assert.ok(u.json.checks.judgments.some((j: any) => j.id === Q && j.relation === 'contradicts'), JSON.stringify(u.json.checks.judgments));
+  // 승인 전에 Q의 소유자가 먼저 20일로 고친다
+  const vq = (await sql(`SELECT version FROM units WHERE id = $1`, [Q]))[0].version;
+  const fq = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: Q, base_version: vq, unit: { summary: '배우자 출산 휴가는 최대 20일까지 신청한다.', body: '배우자 출산 휴가는 최대 20일까지 신청한다.' }, reason: '법 개정 반영', sources: src } });
+  assert.equal((await decide(fq.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
+  await sql(`UPDATE units SET review_requested = NULL WHERE id = $1`, [Q]); // Q를 고치며 P(10일)와 어긋난다고 P에 붙은 요청은 이 테스트와 상관없다
+  await embedded();
+  await idle();
+  // 이제 P의 개정을 승인한다. Q는 이미 20일이라 어긋나지 않는다.
+  assert.equal((await decide(u.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
+  await idle();
+  assert.equal(await requestOf(Q), null, JSON.stringify(await requestOf(Q)));
+});

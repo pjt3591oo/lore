@@ -12,6 +12,8 @@ export interface Judgment {
   id: string;
   relation: Relation;
   reason: string;
+  /** 판정한 때 그 단위의 버전. 그 뒤 고쳐졌으면 이 판정으로 재검토 요청을 붙이지 않는다(옛 내용에 대한 판정이다). */
+  version?: number;
 }
 
 export interface JudgeUnit {

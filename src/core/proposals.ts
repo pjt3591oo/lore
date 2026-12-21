@@ -365,15 +365,20 @@ async function judgeSimilar(
   // degraded: 판정이 켜져 있는데 임베딩이나 LLM 호출이 실패해 후보를 다 보지 못했다. 반영되면 전파 작업(propagate)이 다시 본다.
   if (!judgeEnabled()) return { duplicates: sim.duplicates, conflicts: sim.conflicts };
   const ids = [...sim.duplicates, ...sim.conflicts, ...sim.weak].slice(0, JUDGE_MAX_UNITS);
-  const ask = ids.filter(id => !known.some(k => k.id === id));
+  // 앞서 받은 판정은 그 단위가 그 뒤 고쳐지지 않았을 때만 다시 쓴다(제안 검사의 판정은 며칠 전 것일 수 있다)
+  const versions = new Map(
+    ids.length ? (await db().query<{ id: string; version: number }>('SELECT id, version FROM units WHERE id = ANY($1)', [ids])).rows.map(r => [r.id, r.version]) : []
+  );
+  const usable = known.filter(k => ids.includes(k.id) && (k.version === undefined || k.version === versions.get(k.id)));
+  const ask = ids.filter(id => !usable.some(k => k.id === id));
   let fresh: Judgment[] = [];
   if (ask.length) {
-    const rows = (await db().query('SELECT id, type, title, summary, body, valid_from, valid_until FROM units WHERE id = ANY($1)', [ask])).rows;
+    const rows = (await db().query('SELECT id, type, title, summary, body, valid_from, valid_until, version FROM units WHERE id = ANY($1)', [ask])).rows;
     const r = await judgeRelations(candidate, ask.map(id => rows.find(x => x.id === id)).filter(Boolean));
     if (!r) return { duplicates: sim.duplicates, conflicts: sim.conflicts, degraded: true };
-    fresh = r;
+    fresh = r.map(j => ({ ...j, version: rows.find(x => x.id === j.id)?.version }));
   }
-  const judgments = [...known.filter(k => ids.includes(k.id)), ...fresh];
+  const judgments = [...usable, ...fresh];
   const rel = new Map(judgments.map(j => [j.id, j.relation]));
   const linked = new Set((candidate.links ?? []).filter(l => l.rel === 'contradicts').map(l => l.target_id));
   const dup = new Set<string>();
@@ -879,7 +884,14 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
       if (changed) contradicting = (sim.judgments ?? []).filter(j => j.relation === 'contradicts' && stillActive.includes(j.id));
       // 승인 때 판정은 가까운 단위 몇 개(JUDGE_MAX_UNITS)만 본다. 같은 값을 옮겨 적은 단위가 더 많으면 나머지는 반영한 뒤 전파 작업이 본다.
       // LLM이 실패해 아무것도 판정하지 못한 경우도 같다. 가져오기(recheck)는 단위 자신을 다시 판정하므로 따로 하지 않는다.
-      if (changed && !recheck) propagate = (sim.judgments ?? []).map(j => j.id);
+      if (changed && !recheck) {
+        // 판정한 뒤 고쳐진 단위는 판정하지 않은 것으로 친다. 전파 작업이 지금 내용으로 다시 본다.
+        const js = sim.judgments ?? [];
+        const now = new Map(
+          js.length ? (await c.query<{ id: string; version: number }>('SELECT id, version FROM units WHERE id = ANY($1)', [js.map(j => j.id)])).rows.map(r => [r.id, r.version]) : []
+        );
+        propagate = js.filter(j => j.version === undefined || j.version === now.get(j.id)).map(j => j.id);
+      }
     }
 
     const { unitId, version } = await apply(c, pr, patch, pr.proposed_by, actor, d.unit_id);
@@ -900,7 +912,12 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     // 개정과 어긋난다고 판정된 단위에 재검토 요청을 붙인다. 그 단위가 다시 반영될 때까지 검색에서 stale로 보인다.
     for (const j of contradicting) {
       const req: ReviewRequest = { by_unit: unitId, proposal_id: pr.id, reason: j.reason, at: new Date().toISOString() };
-      const r = await c.query(`UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' RETURNING id`, [j.id, JSON.stringify(req)]);
+      // 판정한 뒤 그 단위가 고쳐졌으면 옛 내용에 대한 판정이다. 붙이지 않는다(반영되면 전파 작업이 지금 내용으로 다시 본다).
+      const r = await c.query(`UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND ($3::int IS NULL OR version = $3) RETURNING id`, [
+        j.id,
+        JSON.stringify(req),
+        j.version ?? null
+      ]);
       if (r.rowCount) await audit(c, actor, 'review_requested', j.id, { ...req });
     }
     const status = p.auth === 'system' ? 'auto_approved' : 'approved';
@@ -1054,10 +1071,10 @@ async function judgeWide(cand: UnitInput, ids: string[]): Promise<Judgment[] | u
   const out: Judgment[] = [];
   for (let i = 0; i < ids.length; i += JUDGE_MAX_UNITS) {
     const batch = ids.slice(i, i + JUDGE_MAX_UNITS);
-    const rows = (await db().query('SELECT id, type, title, summary, body, valid_from, valid_until FROM units WHERE id = ANY($1)', [batch])).rows;
+    const rows = (await db().query('SELECT id, type, title, summary, body, valid_from, valid_until, version FROM units WHERE id = ANY($1)', [batch])).rows;
     const r = await judgeRelations(cand, batch.map(id => rows.find(x => x.id === id)).filter(Boolean));
     if (!r) return undefined;
-    out.push(...r);
+    out.push(...r.map(j => ({ ...j, version: rows.find(x => x.id === j.id)?.version })));
   }
   return out;
 }
@@ -1158,7 +1175,11 @@ export async function propagateRevision(job: { unit_id: string; version: number;
     for (const j of contradicting) {
       const req: ReviewRequest = { by_unit: u.id, proposal_id: job.proposal_id, reason: j.reason, at: new Date().toISOString() };
       // 다른 개정이 붙인 요청은 덮어쓰지 않는다(그 단위는 이미 재검토 대상이다)
-      const r = await c.query(`UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND review_requested IS NULL RETURNING id`, [j.id, JSON.stringify(req)]);
+      // 판정하는 사이(배치마다 수 초씩) 그 단위가 고쳐졌으면 옛 내용에 대한 판정이라 붙이지 않는다
+      const r = await c.query(
+        `UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND review_requested IS NULL AND ($3::int IS NULL OR version = $3) RETURNING id`,
+        [j.id, JSON.stringify(req), j.version ?? null]
+      );
       if (r.rowCount) {
         flagged.push(j.id);
         await audit(c, actor, 'review_requested', j.id, { ...req, propagated: true });

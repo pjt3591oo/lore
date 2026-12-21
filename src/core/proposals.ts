@@ -864,7 +864,10 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     // 후보를 그대로 둔 채 승인하면 같은 대상의 두 단위가 함께 현행이 되므로 검토자의 확인을 받는다.
     // 수정도 같다. 개정한 내용과 어긋나는 다른 단위가 남으면 검토자가 확인해야 하고, 그 단위에는 재검토 요청을 붙인다.
     let contradicting: Judgment[] = [];
-    const recheck = system && !!d.recheck;
+    // 가져오기(사람이 쓴 파일)로 새로 만든 단위만 다시 판정해 자기에게 요청을 붙인다(recheck). 이미 있는 단위를 고친 것은
+    // 개정이다: 사람이 반영한 개정처럼 옛 값을 적은 다른 단위에 요청을 붙인다(propagate). 그러지 않으면 승인 때 판정한
+    // 8개 너머의 옛 사본은 표시 없이 남고, 새 값으로 고친 단위 자신이 "옛 사본과 어긋난다"는 요청을 받았다.
+    const recheck = system && !!d.recheck && pr.action === 'create';
     /** 반영한 뒤 판정 상한(JUDGE_MAX_UNITS) 너머의 단위까지 볼 전파 작업. 이미 판정한 단위 id */
     let propagate: string[] | undefined;
     if ((pr.action === 'create' || pr.action === 'update') && candidate && (candidate.status ?? 'active') === 'active') {

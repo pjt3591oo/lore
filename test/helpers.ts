@@ -1,4 +1,4 @@
-import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
+import { spawn, execFile, execFileSync, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
 import pg from 'pg';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -26,6 +26,13 @@ export async function resetDb() {
 
 export function cli(env: NodeJS.ProcessEnv, ...args: string[]): string {
   return execFileSync(process.execPath, [tsx, 'src/cli.ts', ...args], { env, encoding: 'utf8' });
+}
+
+/** CLI를 기다리는 동안에도 테스트 프로세스가 돌린 가짜 LLM·임베딩 서버가 응답하도록 비동기로 돌린다 */
+export function cliAsync(env: NodeJS.ProcessEnv, ...args: string[]): Promise<string> {
+  return new Promise((resolve, reject) =>
+    execFile(process.execPath, [tsx, 'src/cli.ts', ...args], { env, encoding: 'utf8' }, (e, out, err) => (e ? reject(new Error(`${e.message}\n${err}`)) : resolve(out)))
+  );
 }
 
 export function issue(env: NodeJS.ProcessEnv, user: string, scopes = 'read'): string {

@@ -138,6 +138,7 @@ async function importDir(dir: string, defaultOwner?: string) {
       // 반영한 뒤 다시 판정해 어긋나는 단위에 재검토 요청을 붙인다. 내보낸 백업(id 있음)은 이미 검사받은 내용이라 다시 보지 않는다.
       const recheck = typeof unit.id !== 'string';
       const applied = r.status === 'pending' ? await decide(SYSTEM, r.proposal_id, { decision: 'approve', note: '마크다운 가져오기', audit_action: 'import', acknowledge_conflicts: true, restore: true, unit_id: keepId, recheck }) : undefined;
+      // 새로 만든 단위는 다시 판정하고(recheck), 고친 단위는 개정처럼 옛 값을 적은 단위를 찾는다(propagate). 둘 다 서버 작업자가 돈다.
       if (recheck && applied?.unit_id && judgeEnabled()) rechecks++;
       if (reviewRequested?.by_unit && (existing?.id ?? applied?.unit_id)) requests.push({ file, unitId: (existing?.id ?? applied?.unit_id)!, rq: reviewRequested });
       if (replacedOn?.id && replacedOn?.date) schedules.push({ file, unitId: existing?.id ?? applied?.unit_id ?? undefined, by: String(replacedOn.id), date: String(replacedOn.date instanceof Date ? replacedOn.date.toISOString().slice(0, 10) : replacedOn.date) });

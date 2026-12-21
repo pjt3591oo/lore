@@ -6,11 +6,15 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { ChildProcess } from 'node:child_process';
 import pg from 'pg';
-import { TEST_DB, api, baseEnv, cli, issue, judgePrompt, resetDb, startServer } from './helpers.js';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { TEST_DB, api, baseEnv, cli, cliAsync, issue, judgePrompt, resetDb, startServer } from './helpers.js';
 
 const port = 19820 + Math.floor(Math.random() * 30);
 let server: ChildProcess, llm: Server, emb: Server, hr: string;
 let llmCalls = 0;
+let env: NodeJS.ProcessEnv;
 const src = [{ title: '취업규칙', url: 'https://example.com/rules', checked_at: '2026-12-01' }];
 
 async function sql(q: string, params: unknown[] = []) {
@@ -71,7 +75,7 @@ const listen = async (s: Server) => {
 before(async () => {
   llm = fakeLlm();
   emb = fakeEmbed();
-  const env = baseEnv(port, { LORE_LAUNCH_DATE: '2020-01-01', LORE_LLM_URL: await listen(llm), LORE_EMBED_URL: await listen(emb) });
+  env = baseEnv(port, { LORE_LAUNCH_DATE: '2020-01-01', LORE_LLM_URL: await listen(llm), LORE_EMBED_URL: await listen(emb) });
   await resetDb();
   cli(env, 'migrate');
   cli(env, 'domain', 'add', 'hr', '--owner', 'people-team');
@@ -343,4 +347,26 @@ test('판정한 뒤 그 단위가 이미 고쳐졌으면, 옛 내용으로 내�
   assert.equal((await decide(u.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
   await idle();
   assert.equal(await requestOf(Q), null, JSON.stringify(await requestOf(Q)));
+});
+
+test('id 없는 파일을 다시 가져와 고친 단위는 개정처럼 옛 사본에 요청을 붙이고, 자기에게는 붙이지 않는다', async () => {
+  const title = '연차 상한 규정(가져오기)';
+  const R = await make({ type: 'rule', title, summary: '연차는 최대 25일이다.', body: '연차는 최대 25일이다.' });
+  // 승인 때 판정하는 수(8개)보다 많은 사본
+  const copies: string[] = [];
+  for (let i = 1; i <= 10; i++) copies.push(await make({ type: 'procedure', title: `연차 사용 안내 ${i}호`, summary: `연차는 최대 25일까지 쓴다(${i}호).`, body: `${i}호 안내: 연차는 최대 25일까지 쓴다.` }));
+  await embedded();
+  await idle();
+  // 사람이 쓴 마크다운(id 없음)을 고쳐 다시 가져온다: 25일 → 26일
+  const dir = mkdtempSync(join(tmpdir(), 'lore-imp-'));
+  mkdirSync(join(dir, 'hr'));
+  writeFileSync(join(dir, 'hr', 'leave.md'), `---\ntype: rule\ntitle: ${title}\nsummary: 연차는 최대 26일이다.\ndomain: hr\nowner: people-team\n---\n\n연차는 최대 26일이다.\n`);
+  const out = await cliAsync(env, 'import', dir);
+  assert.match(out, /수정 1/, out);
+  assert.equal((await sql(`SELECT summary FROM units WHERE id = $1`, [R]))[0].summary, '연차는 최대 26일이다.');
+  await embedded();
+  await until(async () => (await sql(`SELECT count(*)::int n FROM jobs WHERE status IN ('queued','running') AND kind IN ('embed','propagate','recheck') AND run_after <= now()`))[0].n === 0, 60_000);
+  const by = await sql(`SELECT id, review_requested->>'by_unit' AS by FROM units WHERE id = ANY($1)`, [copies]);
+  assert.deepEqual(by.filter(r => r.by !== R).map(r => r.id), [], '옛 값(25일)을 적은 사본 모두에 고친 단위가 요청을 붙여야 한다 ' + JSON.stringify({ R, by, self: await requestOf(R) }));
+  assert.equal(await requestOf(R), null, '새 값으로 고친 단위 자신은 재검토 대상이 아니다');
 });

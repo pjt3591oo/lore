@@ -249,3 +249,30 @@ test('기대는 단위(depends_on·part_of·example_of)가 폐기·대체되면 
   assert.equal((await decide(u.json.proposal_id, { decision: 'approve' })).status, 200);
   assert.equal(await requestOf(part), null);
 });
+
+test('현행이 아닌 단위에 기대는 링크는, 승인 뒤에도 재검토 대상으로 남는다', async () => {
+  const A = await make({ type: 'rule', title: '사내 보안 교육 이수 기준', summary: '보안 교육은 연 1회 듣는다.', body: '모든 직원은 보안 교육을 연 1회 듣는다.' });
+  // 제안을 받아 둔 사이 기대는 단위가 폐기된다
+  const p = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'create', unit: { type: 'procedure', title: '보안 교육 신청 방법', summary: '보안 교육은 사내 교육 시스템에서 신청한다.', body: '보안 교육 이수 기준에 따라 교육 시스템에서 신청한다.', domain: 'hr', owner: 'people-team', links: [{ rel: 'depends_on', target_id: A }] }, reason: '등록', sources: src } });
+  assert.equal(p.status, 200, JSON.stringify(p.json));
+  const d = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'deprecate', target_id: A, reason: '교육 기준을 정보보호 규정으로 옮겼다' } });
+  assert.equal((await decide(d.json.proposal_id, { decision: 'approve' })).status, 200);
+  const ok = await decide(p.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  const C = ok.json.unit_id as string;
+  const rq = await requestOf(C);
+  assert.equal(rq?.by_unit, A, '폐기된 단위에 기대는 채로 반영됐다');
+  assert.equal(rq.relation, 'depends_on');
+
+  // 링크는 그대로 두고 다른 곳만 고쳐 승인해도 요청은 남는다
+  const v = (await sql(`SELECT version FROM units WHERE id = $1`, [C]))[0].version;
+  const u = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: C, base_version: v, unit: { summary: '보안 교육은 교육 시스템에서 신청한다.' }, reason: '문구', sources: src } });
+  assert.equal((await decide(u.json.proposal_id, { decision: 'approve' })).status, 200);
+  assert.equal((await requestOf(C))?.by_unit, A, '링크가 여전히 폐기된 단위를 가리킨다');
+
+  // 기대는 관계가 아니면 related로 바꾸면 풀린다
+  const v2 = (await sql(`SELECT version FROM units WHERE id = $1`, [C]))[0].version;
+  const u2 = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: C, base_version: v2, unit: { links: [{ rel: 'related', target_id: A }] }, reason: '링크', sources: src } });
+  assert.equal((await decide(u2.json.proposal_id, { decision: 'approve' })).status, 200);
+  assert.equal(await requestOf(C), null);
+});

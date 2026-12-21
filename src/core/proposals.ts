@@ -1220,6 +1220,36 @@ async function flagDependents(c: Tx, id: string, actor: Actor, why: 'deprecated'
   }
 }
 
+/**
+ * 반영된 현행 단위가 현행이 아닌 단위에 기대면(depends_on·part_of·example_of) 재검토 요청을 붙인다.
+ * 제안을 받아 둔 사이 기대는 단위가 폐기·대체되면 승인 검사의 경고는 아무도 보지 못하고, 사람이 승인하면 붙어 있던
+ * 요청도 풀려서, 링크가 사라진 단위를 가리키는데도 아무 표시가 없었다.
+ */
+async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: string): Promise<void> {
+  const t = (
+    await c.query<{ id: string; title: string; status: string; superseded_by: string | null; next_title: string | null }>(
+      `SELECT t.id, t.title, t.status, t.superseded_by, n.title AS next_title
+         FROM units u, jsonb_array_elements(u.links) l
+         JOIN units t ON t.id = l->>'target_id'
+         LEFT JOIN units n ON n.id = t.superseded_by
+        WHERE u.id = $1 AND u.status = 'active' AND u.review_requested IS NULL AND l->>'rel' = ANY($2) AND t.status <> 'active'
+        ORDER BY t.id LIMIT 1`,
+      [id, DEPENDENT_RELS]
+    )
+  ).rows[0];
+  if (!t) return;
+  const what = t.status === 'superseded' && t.superseded_by ? `'${t.next_title}'(${t.superseded_by})로 대체됐다` : '폐기됐다';
+  const rq: ReviewRequest = {
+    by_unit: t.id,
+    proposal_id: proposalId,
+    reason: `기대는 단위 '${t.title}'(${t.id})가 ${what}. 링크를 현행 단위로 고치거나, 기대는 관계가 아니면 related로 바꾼다.`,
+    at: new Date().toISOString(),
+    relation: 'depends_on'
+  };
+  await c.query('UPDATE units SET review_requested = $2 WHERE id = $1', [id, JSON.stringify(rq)]);
+  await audit(c, actor, 'review_requested', id, { ...rq });
+}
+
 /** 폐기됐던 단위가 다시 현행이 되면, 폐기 때문에 기대는 단위에 붙였던 요청을 거둔다 */
 async function withdrawDependencyRequests(c: Tx, id: string, actor: Actor): Promise<void> {
   const rows = (
@@ -1331,6 +1361,7 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
       await withdrawDependencyRequests(c, unitId, reviewer);
     }
   }
+  await flagRetiredLinks(c, unitId, reviewer, pr.id);
   const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [unitId])).rows[0];
   await c.query('INSERT INTO unit_versions (unit_id, version, snapshot, proposal_id) VALUES ($1,$2,$3,$4)', [unitId, version, snap, pr.id]);
   await audit(c, reviewer, 'apply', unitId, { proposal_id: pr.id, version });

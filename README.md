@@ -103,7 +103,19 @@ npm run lore -- token issue --user <사용자> --scopes read,propose
 docker compose --profile app up -d --build
 ```
 
-`http://localhost:8080`의 nginx가 앱 컨테이너 2대에 요청을 나눈다. 프로토콜이 무상태라 세션 공유가 필요 없다.
+`http://localhost:8080`의 nginx가 앱 컨테이너 2대에 요청을 나눈다. 프로토콜이 무상태라 세션 공유가 필요 없다. 포트는 `LORE_LB_PORT`로 바꾼다.
+
+앱 컨테이너 설정은 개발용 `.env`와 따로 둔다. `docker/lore.env`가 기본값이고, 프로젝트 루트의 `deploy.env`(선택, 커밋하지 않는다)에 적은 값이 그것을 덮어쓴다. compose는 `.env`를 자동으로 읽기 때문에 거기서 값을 끌어오면 개발용 주소(예: `LORE_LLM_URL=http://127.0.0.1:8080`)가 컨테이너에 들어가 판정이 꺼진다.
+
+```
+# deploy.env 예
+LORE_LLM_URL=http://host.docker.internal:8080
+LORE_PUBLIC_URL=https://lore.example.com
+```
+
+- 주소는 컨테이너 안에서 닿아야 한다. 호스트에서 도는 서버는 `127.0.0.1`이 아니라 `host.docker.internal`로 적고, 그 서버가 외부(컨테이너) 접속을 받아야 한다. strata는 로컬 접속만 받아 컨테이너에서 403을 돌려준다.
+- 컨테이너는 죽거나 호스트가 다시 켜지면 다시 뜬다(`restart: unless-stopped`). 종료 신호를 받으면 처리 중인 요청과 작업을 마무리하고 내려간다(`stop_grace_period` 15초, `LORE_SHUTDOWN_TIMEOUT_MS` 8초).
+- nginx는 앱 컨테이너 주소를 10초마다 다시 읽는다. 다시 배포해 컨테이너 주소가 바뀌어도 nginx를 다시 띄울 필요가 없다.
 
 ## 환경 변수
 

@@ -6,3 +6,4 @@ data/
 !.env.example
 *.log
 .claude/settings.local.json
+deploy.env

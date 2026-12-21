@@ -12,6 +12,7 @@ services:
       - "55432:5432"
     volumes:
       - pgdata:/var/lib/postgresql
+    restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U lore -d lore"]
       interval: 2s
@@ -34,25 +35,31 @@ services:
   lore:
     build: .
     image: lore:latest
-    environment:
-      DATABASE_URL: postgres://lore:lore@postgres:5432/lore
-      LORE_EMBED_URL: ${LORE_EMBED_URL:-http://host.docker.internal:11434}
-      LORE_PUBLIC_URL: ${LORE_PUBLIC_URL:-http://localhost:8080}
-      LORE_OAUTH_ISSUER: ${LORE_OAUTH_ISSUER:-}
+    # 컨테이너 설정은 개발용 .env와 따로 둔다. compose는 프로젝트의 .env를 자동으로 읽으므로, 거기서 값을 끌어오면
+    # 개발용 주소(127.0.0.1의 LLM 서버, localhost:8787의 공개 주소)가 컨테이너에 들어가 판정이 꺼지거나 링크가 틀어진다.
+    # docker/lore.env가 기본값이고, deploy.env(선택, 커밋하지 않는다)가 그것을 덮어쓴다.
+    env_file:
+      - docker/lore.env
+      - path: deploy.env
+        required: false
     depends_on:
       postgres:
         condition: service_healthy
     deploy:
       replicas: 2
+    restart: unless-stopped
+    # 종료 신호를 받으면 처리 중인 요청과 작업을 LORE_SHUTDOWN_TIMEOUT_MS(기본 8초)까지 마무리한다. 그보다 길게 기다린다.
+    stop_grace_period: 15s
     profiles: ["app"]
 
   lb:
     image: nginx:1.29-alpine
     ports:
-      - "8080:80"
+      - "${LORE_LB_PORT:-8080}:80"
     volumes:
       - ./docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on: [lore]
+    restart: unless-stopped
     profiles: ["app"]
 
 volumes:

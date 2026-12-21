@@ -50,6 +50,10 @@ export function UnitDetail() {
               <Notice color="amber">
                 {u.review_requested.hidden ? (
                   <>읽을 수 없는 단위와 어긋난다고 판정돼 재검토를 기다린다.</>
+                ) : u.review_requested.relation === 'depends_on' ? (
+                  <>
+                    이 단위가 기대던 단위가 폐기되거나 대체돼 재검토를 기다린다. <RLink to={`/units/${u.review_requested.by_unit}`}>그 단위 보기</RLink>
+                  </>
                 ) : u.review_requested.recheck ? (
                   <>
                     반영한 뒤 다시 판정해 보니 다른 단위{u.review_requested.relation === 'duplicate' ? '와 같은 대상을 다룬다' : '와 어긋난다'}. 재검토를 기다린다.{' '}

@@ -96,7 +96,8 @@ export interface ReviewRequest {
   at: string;
   /** 반영한 뒤 다시 판정해서 붙은 요청(recheck). 없으면 다른 단위의 개정이 붙인 요청이다. */
   recheck?: boolean;
-  relation?: 'contradicts' | 'duplicate';
+  /** depends_on: 이 단위가 links로 기대던 단위(by_unit)가 폐기·대체됐다 */
+  relation?: 'contradicts' | 'duplicate' | 'depends_on';
 }
 
 export interface SearchHit {

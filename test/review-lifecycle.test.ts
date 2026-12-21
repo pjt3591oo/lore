@@ -90,7 +90,12 @@ async function until<T>(f: () => Promise<T | undefined | false>, ms = 30_000): P
   for (;;) {
     const v = await f();
     if (v) return v;
-    if (Date.now() > end) throw new Error('기다리던 상태가 되지 않았다');
+    if (Date.now() > end) {
+      console.log('DIAG jobs', JSON.stringify(await sql(`SELECT id, kind, status, attempts, run_after > now() AS later, payload->>'unit_id' AS u, payload->>'tries' AS tries, last_error FROM jobs WHERE id > (SELECT max(id) - 12 FROM jobs) ORDER BY id`)));
+      console.log('DIAG units', JSON.stringify(await sql(`SELECT id, title, version, embedded_version, status, review_requested->>'by_unit' rq FROM units ORDER BY created_at`)));
+      console.log('DIAG audit', JSON.stringify(await sql(`SELECT action, target, left(detail::text, 200) d FROM audit_log WHERE at > now() - interval '45 seconds' AND action NOT IN ('proposed','propose') ORDER BY at`)));
+      throw new Error('기다리던 상태가 되지 않았다');
+    }
     await new Promise(r => setTimeout(r, 200));
   }
 }
@@ -207,4 +212,40 @@ test('시행일 대체를 예약해도 기존 단위의 임베딩이 밀리지 �
   // 다른 단위의 개정은 바로 전파된다(임베딩을 기다리며 미뤄지지 않는다)
   await revise(P, 12);
   await until(() => requestOf(Q), 10_000);
+});
+
+test('기대는 단위(depends_on·part_of·example_of)가 폐기·대체되면 그 단위를 재검토 대상으로 표시한다', async () => {
+  const base = await make({ type: 'rule', title: '법인카드 사용 원칙', summary: '법인카드는 업무 목적으로만 쓴다.', body: '법인카드는 업무 목적으로만 쓰고 영수증을 남긴다.' });
+  const dep = await make({ type: 'procedure', title: '법인카드 영수증 제출', summary: '법인카드 영수증은 월말까지 낸다.', body: '법인카드 사용 원칙에 따라 영수증을 월말까지 낸다.', links: [{ rel: 'depends_on', target_id: base }] });
+  const ex = await make({ type: 'case', title: '법인카드로 택시를 탄 경우', summary: '업무 이동이면 된다.', body: '업무 이동이면 법인카드로 택시를 타도 된다.', links: [{ rel: 'example_of', target_id: base }] });
+  const rel = await make({ type: 'fact', title: '법인카드 분실 신고', summary: '분실하면 재무팀에 바로 알린다.', body: '법인카드를 잃어버리면 재무팀에 바로 알린다.', links: [{ rel: 'related', target_id: base }] });
+  await embedded();
+  await idle();
+
+  const d = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'deprecate', target_id: base, reason: '원칙을 경비 규정으로 옮겼다' } });
+  assert.equal((await decide(d.json.proposal_id, { decision: 'approve' })).status, 200);
+  for (const id of [dep, ex]) {
+    const rq = await requestOf(id);
+    assert.equal(rq?.by_unit, base, `${id}는 기대던 단위가 폐기됐으니 재검토 대상이다`);
+    assert.equal(rq.relation, 'depends_on');
+    assert.match(rq.reason, /폐기/);
+  }
+  assert.equal(await requestOf(rel), null, 'related는 기대는 관계가 아니다');
+
+  // 대체: 부분(part_of)이 가리키던 단위가 새 단위로 바뀌면 새 단위를 알려 준다
+  const whole = await make({ type: 'procedure', title: '입사 첫날 안내', summary: '첫날 일정을 안내한다.', body: '입사 첫날 오전에는 장비를 받고 오후에는 교육을 듣는다.' });
+  const part = await make({ type: 'procedure', title: '입사 첫날 장비 수령', summary: '첫날 오전에 장비를 받는다.', body: '입사 첫날 오전 9시에 IT 데스크에서 장비를 받는다.', links: [{ rel: 'part_of', target_id: whole }] });
+  await embedded();
+  await idle();
+  const whole2 = await make({ type: 'procedure', title: '입사 첫 주 안내', summary: '첫 주 일정을 안내한다.', body: '입사 첫 주에는 장비 수령, 교육, 팀 소개를 한다.' }, { supersede: [whole] });
+  await idle();
+  const rq = await requestOf(part);
+  assert.equal(rq?.by_unit, whole);
+  assert.ok(rq.reason.includes(whole2), '대체한 새 단위를 알려 준다');
+
+  // 링크를 새 단위로 고쳐 다시 반영하면 요청은 풀린다
+  const v = (await sql(`SELECT version FROM units WHERE id = $1`, [part]))[0].version;
+  const u = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: part, base_version: v, unit: { links: [{ rel: 'part_of', target_id: whole2 }] }, reason: '링크 갱신', sources: src } });
+  assert.equal((await decide(u.json.proposal_id, { decision: 'approve' })).status, 200);
+  assert.equal(await requestOf(part), null);
 });

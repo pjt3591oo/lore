@@ -1187,6 +1187,51 @@ async function withdrawRequestsFrom(c: Tx, id: string, actor: Actor, why: 'depre
   }
 }
 
+/** 이 관계로 이어진 단위는 대상 단위에 기댄다. 대상이 현행에서 빠지면 다시 봐야 한다(related·contradicts는 아니다). */
+const DEPENDENT_RELS = ['depends_on', 'part_of', 'example_of'];
+
+/**
+ * 단위가 폐기·대체되면 그 단위에 기대는(depends_on·part_of·example_of) 현행 단위에 재검토 요청을 붙인다.
+ * 폐기를 제안할 때 referenced_by로 보이지만 제안자가 읽을 수 있는 도메인만 보이고, 기대는 단위의 소유자는 알 길이 없었다.
+ * 이미 요청이 붙은 단위는 덮어쓰지 않는다.
+ */
+async function flagDependents(c: Tx, id: string, actor: Actor, why: 'deprecated' | 'superseded', proposalId: string | null, byId?: string): Promise<void> {
+  const rows = (
+    await c.query<{ id: string }>(
+      `SELECT id FROM units
+        WHERE status = 'active' AND id <> $1 AND review_requested IS NULL
+          AND EXISTS (SELECT 1 FROM jsonb_array_elements(links) l WHERE l->>'target_id' = $1 AND l->>'rel' = ANY($2))
+        ORDER BY id FOR UPDATE`,
+      [id, DEPENDENT_RELS]
+    )
+  ).rows;
+  if (!rows.length) return;
+  const titles = new Map(
+    (await c.query<{ id: string; title: string }>('SELECT id, title FROM units WHERE id = ANY($1)', [[id, byId].filter(Boolean)])).rows.map(r => [r.id, r.title])
+  );
+  const reason =
+    why === 'superseded' && byId
+      ? `기대는 단위 '${titles.get(id)}'(${id})가 '${titles.get(byId)}'(${byId})로 대체됐다. 링크를 새 단위로 고치고 내용이 아직 맞는지 확인한다.`
+      : `기대는 단위 '${titles.get(id)}'(${id})가 폐기됐다. 이 단위의 내용과 링크가 아직 맞는지 확인한다.`;
+  const rq: ReviewRequest = { by_unit: id, proposal_id: proposalId, reason, at: new Date().toISOString(), relation: 'depends_on' };
+  for (const r of rows) {
+    await c.query('UPDATE units SET review_requested = $2 WHERE id = $1', [r.id, JSON.stringify(rq)]);
+    await audit(c, actor, 'review_requested', r.id, { ...rq });
+  }
+}
+
+/** 폐기됐던 단위가 다시 현행이 되면, 폐기 때문에 기대는 단위에 붙였던 요청을 거둔다 */
+async function withdrawDependencyRequests(c: Tx, id: string, actor: Actor): Promise<void> {
+  const rows = (
+    await c.query<{ id: string; rq: ReviewRequest }>(
+      `WITH old AS (SELECT id, review_requested AS rq FROM units WHERE status = 'active' AND review_requested->>'by_unit' = $1 AND review_requested->>'relation' = 'depends_on' FOR UPDATE)
+       UPDATE units u SET review_requested = NULL FROM old WHERE u.id = old.id RETURNING u.id, old.rq`,
+      [id]
+    )
+  ).rows;
+  for (const r of rows) await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: id, proposal_id: r.rq.proposal_id, why: 'restored' });
+}
+
 /**
  * 재검토 요청은 단위마다 하나다. 요청이 붙어 있는 동안 다른 단위와의 모순은 새 요청으로 남지 못했을 수 있다
  * (전파는 이미 요청이 있는 단위를 덮어쓰지 않는다). 요청을 거둔 단위는 다시 판정해, 다른 단위와 여전히 어긋나면 요청을 되살린다.
@@ -1206,6 +1251,7 @@ async function supersedeUnit(c: Tx, id: string, byId: string, proposalId: string
   );
   if (!r.rows[0]) throw new LoreError('conflict', `supersede 대상이 현행이 아니다: ${id}`, '');
   await withdrawRequestsFrom(c, id, actor, 'superseded', proposalId);
+  await flagDependents(c, id, actor, 'superseded', proposalId, byId);
   const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [id])).rows[0];
   await c.query('INSERT INTO unit_versions (unit_id, version, snapshot, proposal_id) VALUES ($1,$2,$3,$4)', [id, r.rows[0].version, snap, proposalId]);
   await audit(c, actor, 'supersede', id, { proposal_id: proposalId, superseded_by: byId, version: r.rows[0].version });
@@ -1277,7 +1323,13 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
         pr.action === 'update' && patch.reviewed_at === undefined ? (humanReview ? today : cur.reviewed_at) : base.reviewed_at ?? today,
         base.review_interval_days ?? null, JSON.stringify(base.links ?? []), extra, version, author, buildSearchText({ ...full, tags: full.tags ?? [] }), humanReview]
     );
-    if ((base.status ?? 'active') !== 'active' && cur.status === 'active') await withdrawRequestsFrom(c, unitId, reviewer, base.status === 'superseded' ? 'superseded' : 'deprecated', pr.id);
+    if ((base.status ?? 'active') !== 'active' && cur.status === 'active') {
+      const why = base.status === 'superseded' ? 'superseded' : 'deprecated';
+      await withdrawRequestsFrom(c, unitId, reviewer, why, pr.id);
+      await flagDependents(c, unitId, reviewer, why, pr.id, base.superseded_by ?? undefined);
+    } else if ((base.status ?? 'active') === 'active' && cur.status !== 'active') {
+      await withdrawDependencyRequests(c, unitId, reviewer);
+    }
   }
   const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [unitId])).rows[0];
   await c.query('INSERT INTO unit_versions (unit_id, version, snapshot, proposal_id) VALUES ($1,$2,$3,$4)', [unitId, version, snap, pr.id]);

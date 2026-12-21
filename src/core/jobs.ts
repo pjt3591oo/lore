@@ -40,7 +40,9 @@ const handlers: Record<string, Handler> = {
     // 같은 단위를 여러 번 고치면 작업이 여럿 쌓인다. 이미 지금 버전으로 만들었으면 다시 부르지 않는다.
     if (!u || u.embedded_version === u.version) return;
     const [v] = await embed([unitEmbeddingText({ ...(u.extra ?? {}), ...u, aliases: u.extra?.aliases })]);
-    await db().query('UPDATE units SET embedding = $2::vector, embedded_version = $3 WHERE id = $1 AND version = $3', [u.id, toVectorLiteral(v!), u.version]);
+    const w = await db().query('UPDATE units SET embedding = $2::vector, embedded_version = $3 WHERE id = $1 AND version = $3', [u.id, toVectorLiteral(v!), u.version]);
+    // 임베딩을 만드는 사이 버전이 바뀌었다(대체, 예약 대체 등). 새 버전으로 다시 만든다. 그러지 않으면 한 시간마다 도는 정리 작업까지 밀린다.
+    if (!w.rowCount) await enqueue(null, 'embed', { unit_id });
   },
 
   /** 앞날부터 시행되는 단위가 승인될 때 예약한 대체 */

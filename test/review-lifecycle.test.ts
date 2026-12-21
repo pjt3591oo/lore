@@ -190,3 +190,21 @@ test('요청이 한 칸이라 가려진 다른 모순은, 앞 요청을 거둘 �
   assert.equal(req.recheck, true);
   assert.ok(!String(req.reason).includes(first), '폐기된 단위는 이유에 없다');
 });
+
+test('시행일 대체를 예약해도 기존 단위의 임베딩이 밀리지 않아, 다른 개정의 전파가 멈추지 않는다', async () => {
+  const y = new Date().getUTCFullYear() + 1;
+  const G = await make({ type: 'rule', title: '출장 숙박비 기준', summary: '숙박비는 1박 10만원까지 준다.', body: '출장 숙박비는 1박 10만원까지 실비로 준다.' });
+  const P = await make({ type: 'rule', title: '육아 휴가 최대 일수', summary: '육아 휴가는 최대 10일이다.', body: '육아 휴가는 최대 10일이다.' });
+  const Q = await make({ type: 'procedure', title: '육아 휴가 신청 안내', summary: '육아 휴가는 최대 10일까지 신청한다.', body: '육아 휴가 신청은 최대 10일 범위에서 한다.' });
+  await embedded();
+  await idle();
+  // G를 내년부터 시행되는 새 기준으로 대체하도록 예약한다. G는 유효 기간만 줄어든 새 버전이 된다(내용은 그대로).
+  await make({ type: 'rule', title: '출장 숙박비 기준 개정', summary: '숙박비는 1박 12만원까지 준다.', body: '출장 숙박비는 1박 12만원까지 실비로 준다.', valid_from: `${y}-01-01` }, { supersede: [G] });
+  const [g] = await sql(`SELECT version, embedded_version, valid_until FROM units WHERE id = $1`, [G]);
+  assert.ok(g.version > 1 && g.valid_until);
+  await until(async () => (await sql(`SELECT count(*)::int n FROM units WHERE status = 'active' AND embedded_version IS DISTINCT FROM version`))[0].n === 0, 5_000);
+
+  // 다른 단위의 개정은 바로 전파된다(임베딩을 기다리며 미뤄지지 않는다)
+  await revise(P, 12);
+  await until(() => requestOf(Q), 10_000);
+});

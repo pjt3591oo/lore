@@ -918,7 +918,10 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
  */
 async function scheduleSupersede(c: Tx, id: string, byId: string, from: string, proposalId: string, actor: Actor): Promise<void> {
   const r = await c.query(
-    `UPDATE units SET valid_until = LEAST(COALESCE(valid_until, $2::date - 1), $2::date - 1), version = version + 1, updated_by = $3, updated_at = now()
+    // 내용(임베딩 텍스트)은 그대로라 임베딩이 지금 버전이었으면 새 버전도 같은 임베딩이다. 맞춰 두지 않으면 임베딩 작업 없이
+    // embedded_version만 밀려, 판정 작업(recheck·propagate)이 임베딩을 기다리며 모두 미뤄진다.
+    `UPDATE units SET valid_until = LEAST(COALESCE(valid_until, $2::date - 1), $2::date - 1), version = version + 1,
+            embedded_version = CASE WHEN embedded_version = version THEN version + 1 ELSE embedded_version END, updated_by = $3, updated_at = now()
       WHERE id = $1 AND status = 'active' RETURNING version, valid_until::text`,
     [id, from, actor]
   );
@@ -1196,7 +1199,8 @@ async function recheckAfterWithdraw(c: Tx, id: string, version: number, proposal
 /** 단위를 다른 단위로 대체한다. 새 버전과 이력을 남긴다. */
 async function supersedeUnit(c: Tx, id: string, byId: string, proposalId: string | null, actor: Actor): Promise<void> {
   const r = await c.query(
-    `UPDATE units SET status = 'superseded', superseded_by = $2, version = version + 1, updated_by = $3, updated_at = now()
+    `UPDATE units SET status = 'superseded', superseded_by = $2, version = version + 1,
+            embedded_version = CASE WHEN embedded_version = version THEN version + 1 ELSE embedded_version END, updated_by = $3, updated_at = now()
       WHERE id = $1 AND status = 'active' RETURNING version`,
     [id, byId, actor]
   );

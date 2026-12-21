@@ -218,3 +218,42 @@ test('기대던 단위가 폐기된 재검토 요청은 내보내고 다시 가�
   assert.deepEqual(await got(C), rq, '확인하지 않은 요청은 되살린다');
   assert.equal(await got(D), null, '내보낼 때 요청이 없던 단위에 새로 붙이지 않는다');
 });
+
+// 57차에서 찾은 문제의 재현. 아직 고치지 않아 실패하므로 todo로 둔다(전체 테스트를 깨지 않는다). 고치면 todo를 뗀다.
+test('사람이 쓴 파일(id 없음)은 같은 제목의 대체된 단위가 아니라 현행 단위를 고친다', { todo: '가져오기가 같은 제목의 대체된 단위를 고친다(57차, 미해결)' }, async () => {
+  const OLD = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FD1';
+  const NEW = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FD2';
+  const title = '출장비 정산 기한';
+  const d = tmp('lore-same-');
+  mkdirSync(join(d, 'finance'), { recursive: true });
+  const fm = (id: string, t: string, summary: string, extra = '') =>
+    `---\nid: ${id}\ntype: rule\ntitle: ${t}\nsummary: ${summary}\ndomain: finance\nowner: finance-team\n${extra}---\n\n${summary}\n`;
+  await resetDb();
+  setup();
+  writeFileSync(join(d, 'finance', 'old.md'), fm(OLD, title, '출장비는 5일 안에 정산한다.'));
+  assert.match(run('import', d), /문제 0/);
+  // 같은 제목의 새 단위가 옛 단위를 대체했다(화면에서 같은 제목으로 새로 만들며 대체하면 이렇게 된다)
+  writeFileSync(join(d, 'finance', 'old.md'), fm(OLD, title, '출장비는 5일 안에 정산한다.', `status: superseded\nsuperseded_by: ${NEW}\n`));
+  writeFileSync(join(d, 'finance', 'new.md'), fm(NEW, `${title}(개정)`, '출장비는 7일 안에 정산한다.'));
+  assert.match(run('import', d), /문제 0/);
+  await sql(`UPDATE units SET title = $2 WHERE id = $1`, [NEW, title]);
+
+  // 사람이 쓴 문서: id 없이 같은 제목으로 10일로 고친다
+  const h = tmp('lore-human-');
+  mkdirSync(join(h, 'finance'), { recursive: true });
+  writeFileSync(join(h, 'finance', 'trip.md'), `---\ntype: rule\ntitle: ${title}\nsummary: 출장비는 10일 안에 정산한다.\ndomain: finance\nowner: finance-team\n---\n\n출장비는 10일 안에 정산한다.\n`);
+  const out = run('import', h);
+  assert.match(out, /수정 1/, out);
+  const rows = await sql(`SELECT id, status, summary FROM units WHERE id = ANY($1) ORDER BY id`, [[OLD, NEW]]);
+  assert.deepEqual(rows, [
+    { id: OLD, status: 'superseded', summary: '출장비는 5일 안에 정산한다.' },
+    { id: NEW, status: 'active', summary: '출장비는 10일 안에 정산한다.' }
+  ]);
+
+  // 같은 제목의 단위가 현행이 아니기만 하면 몰래 고치지 않고 알린다(되살리려면 status를, 그 단위를 고치려면 id를 적는다)
+  await sql(`UPDATE units SET status = 'deprecated' WHERE id = $1`, [NEW]);
+  writeFileSync(join(h, 'finance', 'trip.md'), `---\ntype: rule\ntitle: ${title}\nsummary: 출장비는 14일 안에 정산한다.\ndomain: finance\nowner: finance-team\n---\n\n출장비는 14일 안에 정산한다.\n`);
+  const out2 = run('import', h);
+  assert.match(out2, /현행이 아니다/, out2);
+  assert.deepEqual((await sql(`SELECT summary FROM units WHERE id = ANY($1) AND summary LIKE '%14일%'`, [[OLD, NEW]])), []);
+});

@@ -198,3 +198,23 @@ test('재검토 요청(알려진 모순)은 내보내고 다시 가져와도 남
   assert.deepEqual((await sql(`SELECT review_requested FROM units WHERE id = $1`, [Q]))[0].review_requested, rq);
   assert.equal((await sql(`SELECT review_requested FROM units WHERE id = $1`, [P]))[0].review_requested, null);
 });
+
+test('기대던 단위가 폐기된 재검토 요청은 내보내고 다시 가져와도 그대로다(확인한 것은 되살리지 않는다)', async () => {
+  const A = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FC1';
+  const C = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FC2';
+  const D = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FC3';
+  const d = tmp('lore-dep-');
+  mkdirSync(join(d, 'hr'), { recursive: true });
+  const rq = { by_unit: A, proposal_id: 'pr_01ARZ3NDEKTSV4RRFFQ69G5FC4', reason: `기대는 단위 '복지 포인트 기준'(${A})가 폐기됐다.`, at: '2026-12-20T00:00:00.000Z', relation: 'depends_on' };
+  writeFileSync(join(d, 'hr', 'a.md'), `---\nid: ${A}\ntype: rule\ntitle: 복지 포인트 기준\nsummary: 복지 포인트는 연초에 준다.\ndomain: hr\nowner: people-team\nstatus: deprecated\n---\n\n복지 포인트는 1월에 준다.\n`);
+  // C: 아직 확인하지 않은 요청이 있다. D: 소유자가 확인해 요청이 없다.
+  writeFileSync(join(d, 'hr', 'c.md'), `---\nid: ${C}\ntype: procedure\ntitle: 복지 포인트 사용 안내\nsummary: 포인트는 복지몰에서 쓴다.\ndomain: hr\nowner: people-team\nlinks:\n  - rel: depends_on\n    target_id: ${A}\nreview_requested:\n  by_unit: ${A}\n  proposal_id: ${rq.proposal_id}\n  reason: "${rq.reason}"\n  at: ${rq.at}\n  relation: depends_on\n---\n\n복지 포인트는 복지몰에서 쓴다.\n`);
+  writeFileSync(join(d, 'hr', 'd.md'), `---\nid: ${D}\ntype: procedure\ntitle: 복지 포인트 정산 안내\nsummary: 남은 포인트는 연말에 사라진다.\ndomain: hr\nowner: people-team\nlinks:\n  - rel: depends_on\n    target_id: ${A}\n---\n\n남은 복지 포인트는 연말에 사라진다.\n`);
+  await resetDb();
+  setup();
+  const out = run('import', d);
+  assert.match(out, /문제 0/, out);
+  const got = async (id: string) => (await sql(`SELECT review_requested FROM units WHERE id = $1`, [id]))[0].review_requested;
+  assert.deepEqual(await got(C), rq, '확인하지 않은 요청은 되살린다');
+  assert.equal(await got(D), null, '내보낼 때 요청이 없던 단위에 새로 붙이지 않는다');
+});

@@ -1151,7 +1151,7 @@ export async function propagateRevision(job: { unit_id: string; version: number;
         if (w.rowCount) {
           withdrawn.push(r.id);
           await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: u.id, proposal_id: r.p, revision: job.proposal_id, why: 'revised', reason: j.reason });
-          await recheckAfterWithdraw(c, r.id, w.rows[0]!.version, job.proposal_id);
+          await recheckAfterWithdraw(c, r.id, w.rows[0]!.version, job.proposal_id, actor);
         }
       }
     }
@@ -1183,7 +1183,7 @@ async function withdrawRequestsFrom(c: Tx, id: string, actor: Actor, why: 'depre
   ).rows;
   for (const r of rows) {
     await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: id, proposal_id: r.rq.proposal_id, why });
-    await recheckAfterWithdraw(c, r.id, r.version, proposalId);
+    await recheckAfterWithdraw(c, r.id, r.version, proposalId, actor);
   }
 }
 
@@ -1225,7 +1225,7 @@ async function flagDependents(c: Tx, id: string, actor: Actor, why: 'deprecated'
  * 제안을 받아 둔 사이 기대는 단위가 폐기·대체되면 승인 검사의 경고는 아무도 보지 못하고, 사람이 승인하면 붙어 있던
  * 요청도 풀려서, 링크가 사라진 단위를 가리키는데도 아무 표시가 없었다.
  */
-async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: string): Promise<void> {
+async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: string | null): Promise<void> {
   const t = (
     await c.query<{ id: string; title: string; status: string; superseded_by: string | null; next_title: string | null }>(
       `SELECT t.id, t.title, t.status, t.superseded_by, n.title AS next_title
@@ -1251,22 +1251,27 @@ async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: str
 }
 
 /** 폐기됐던 단위가 다시 현행이 되면, 폐기 때문에 기대는 단위에 붙였던 요청을 거둔다 */
-async function withdrawDependencyRequests(c: Tx, id: string, actor: Actor): Promise<void> {
+async function withdrawDependencyRequests(c: Tx, id: string, actor: Actor, proposalId: string): Promise<void> {
   const rows = (
-    await c.query<{ id: string; rq: ReviewRequest }>(
+    await c.query<{ id: string; version: number; rq: ReviewRequest }>(
       `WITH old AS (SELECT id, review_requested AS rq FROM units WHERE status = 'active' AND review_requested->>'by_unit' = $1 AND review_requested->>'relation' = 'depends_on' FOR UPDATE)
-       UPDATE units u SET review_requested = NULL FROM old WHERE u.id = old.id RETURNING u.id, old.rq`,
+       UPDATE units u SET review_requested = NULL FROM old WHERE u.id = old.id RETURNING u.id, u.version, old.rq`,
       [id]
     )
   ).rows;
-  for (const r of rows) await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: id, proposal_id: r.rq.proposal_id, why: 'restored' });
+  for (const r of rows) {
+    await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: id, proposal_id: r.rq.proposal_id, why: 'restored' });
+    await recheckAfterWithdraw(c, r.id, r.version, proposalId, actor);
+  }
 }
 
 /**
  * 재검토 요청은 단위마다 하나다. 요청이 붙어 있는 동안 다른 단위와의 모순은 새 요청으로 남지 못했을 수 있다
  * (전파는 이미 요청이 있는 단위를 덮어쓰지 않는다). 요청을 거둔 단위는 다시 판정해, 다른 단위와 여전히 어긋나면 요청을 되살린다.
  */
-async function recheckAfterWithdraw(c: Tx, id: string, version: number, proposalId: string | null): Promise<void> {
+async function recheckAfterWithdraw(c: Tx, id: string, version: number, proposalId: string | null, actor: Actor): Promise<void> {
+  // 판정 없이 알 수 있는 것부터: 현행이 아닌 단위에 기대는 링크(요청이 하나라 가려져 있었을 수 있다)
+  await flagRetiredLinks(c, id, actor, proposalId);
   if (!judgeEnabled()) return;
   await enqueue(c, 'recheck', { unit_id: id, version, proposal_id: proposalId, since: new Date().toISOString(), after_withdraw: true });
 }
@@ -1358,7 +1363,7 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
       await withdrawRequestsFrom(c, unitId, reviewer, why, pr.id);
       await flagDependents(c, unitId, reviewer, why, pr.id, base.superseded_by ?? undefined);
     } else if ((base.status ?? 'active') === 'active' && cur.status !== 'active') {
-      await withdrawDependencyRequests(c, unitId, reviewer);
+      await withdrawDependencyRequests(c, unitId, reviewer, pr.id);
     }
   }
   await flagRetiredLinks(c, unitId, reviewer, pr.id);

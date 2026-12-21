@@ -276,3 +276,26 @@ test('현행이 아닌 단위에 기대는 링크는, 승인 뒤에도 재검토
   assert.equal((await decide(u2.json.proposal_id, { decision: 'approve' })).status, 200);
   assert.equal(await requestOf(C), null);
 });
+
+test('다른 요청에 가려졌던 "기대는 단위가 사라짐"은, 그 요청을 거둘 때 되살린다', async () => {
+  const A = await make({ type: 'rule', title: '사내 복지 포인트 기준', summary: '복지 포인트는 연초에 준다.', body: '복지 포인트는 매년 1월에 준다.' });
+  const X = await make({ type: 'rule', title: '자녀 돌봄 휴가 최대 일수', summary: '자녀 돌봄 휴가는 최대 5일이다.', body: '자녀 돌봄 휴가는 최대 5일이다.' });
+  const C = await make({ type: 'procedure', title: '자녀 돌봄 휴가와 복지 포인트 안내', summary: '자녀 돌봄 휴가는 최대 5일, 포인트는 연초에 받는다.', body: '자녀 돌봄 휴가는 최대 5일 쓰고 복지 포인트는 1월에 받는다.', links: [{ rel: 'depends_on', target_id: A }] });
+  await embedded();
+  await idle();
+  await revise(X, 7); // C는 X와 어긋나 요청이 붙는다
+  await until(async () => (await requestOf(C))?.by_unit === X);
+  await idle();
+
+  // A가 폐기돼도 C에는 이미 요청이 있어 덮어쓰지 않는다
+  const d = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'deprecate', target_id: A, reason: '폐지' } });
+  assert.equal((await decide(d.json.proposal_id, { decision: 'approve' })).status, 200);
+  assert.equal((await requestOf(C)).by_unit, X);
+
+  // X가 폐기돼 그 요청을 거두면, C가 폐기된 A에 기댄다는 사실이 다시 드러나야 한다
+  const dx = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'deprecate', target_id: X, reason: '폐지' } });
+  assert.equal((await decide(dx.json.proposal_id, { decision: 'approve' })).status, 200);
+  const rq = await requestOf(C);
+  assert.equal(rq?.by_unit, A, JSON.stringify(rq));
+  assert.equal(rq.relation, 'depends_on');
+});

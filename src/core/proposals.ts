@@ -685,14 +685,23 @@ export async function listProposals(p: Principal, opts: { status?: string; limit
   const domains = await loadDomains();
   // 검토 대기는 큐다: 오래 기다린 것부터 보여야 하고, 읽을 수 있는 다른 도메인의 제안에 밀려 내가 검토할 제안이 잘리면 안 된다
   const pending = opts.status === 'pending';
+  // 대기 목록은 내가 검토할 수 있는 것(canReview와 같은 규칙)을 DB에서 먼저 고른다. 한도로 자른 뒤에 앞으로 옮기면,
+  // 읽기만 하는 도메인에 더 오래된 대기 제안이 한도만큼 쌓였을 때 내가 검토할 제안이 목록에서 아예 빠진다.
+  const reviewer = p.auth === 'system' || p.scopes.includes('propose');
+  const mine = reviewer ? domains.filter(d => ownsDomain(p, domains, d.path)).map(d => d.path) : [];
+  const security = reviewer && (isAdmin(p) || p.groups.includes(config.securityGroup));
   const rows = (
     await db().query(
       `SELECT pr.*, u.title AS target_title, u.domain AS target_domain, u.version AS target_version FROM proposals pr LEFT JOIN units u ON u.id = pr.target_id
         WHERE pr.domain = ANY($1) AND ($2::text IS NULL OR pr.status = $2)
           -- 대상 단위가 지금 읽을 수 없는 도메인에 있으면 자기 제안만 보인다(제목은 가린다)
           AND (u.id IS NULL OR u.domain = ANY($1) OR pr.proposed_by->>'user' = $4)
-        ORDER BY pr.created_at ${pending ? 'ASC' : 'DESC'} LIMIT $3`,
-      [readable, opts.status ?? null, opts.limit ?? (pending ? PENDING_LIST_LIMIT : LIST_LIMIT), p.user]
+        ORDER BY ${
+          pending
+            ? `CASE WHEN COALESCE((pr.checks->>'security_review_required')::boolean, false) THEN $6 ELSE (pr.domain = ANY($5) OR COALESCE(u.domain = ANY($5), false)) END DESC,`
+            : ''
+        } pr.created_at ${pending ? 'ASC' : 'DESC'} LIMIT $3`,
+      [readable, opts.status ?? null, opts.limit ?? (pending ? PENDING_LIST_LIMIT : LIST_LIMIT), p.user, ...(pending ? [mine, security] : [])]
     )
   ).rows;
   const out = rows.map(r => ({ ...normalizeProposal(r), target_title: r.target_domain && !readable.includes(r.target_domain) ? null : r.target_title ?? null, can_review: r.status === 'pending' && canReview(p, domains, r), outdated: isOutdated(r) }));

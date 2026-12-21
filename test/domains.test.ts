@@ -2,7 +2,9 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChildProcess } from 'node:child_process';
-import { api, baseEnv, cli, issue, resetDb, startServer } from './helpers.js';
+import pg from 'pg';
+import { api, baseEnv, cli, issue, resetDb, startServer, TEST_DB } from './helpers.js';
+import { PENDING_LIST_LIMIT } from '../src/core/proposals.js';
 
 const port = 19650 + Math.floor(Math.random() * 30);
 const env = baseEnv(port, { LORE_LLM_URL: '', LORE_EMBED_URL: 'none', LORE_MAX_PENDING_PER_USER: '500' });
@@ -69,4 +71,26 @@ test('검토 대기 목록은 내가 검토할 제안을 앞에, 오래 기다�
   const all = (await api(port, closer, '/proposals')).json as any[];
   assert.equal(all.length, 100);
   assert.equal(all[0].id, second.json.proposal_id);
+});
+
+test('읽기만 하는 도메인의 대기 제안이 목록 한도보다 많아도, 내가 검토할 제안은 잘리지 않는다', async () => {
+  // 위 테스트의 재무 공지(closer는 읽기만 한다)를 한도만큼 더 쌓는다. 모두 결산 제안보다 오래됐다.
+  const c = new pg.Client({ connectionString: TEST_DB });
+  await c.connect();
+  await c.query(
+    `INSERT INTO proposals
+     SELECT (jsonb_populate_record(NULL::proposals, to_jsonb(p) || jsonb_build_object('id', 'pr_bulk' || lpad(i::text, 20, '0'), 'created_at', now() - interval '30 days' + i * interval '1 second'))).*
+       FROM proposals p, generate_series(1, $1::int) i
+      WHERE p.id = (SELECT id FROM proposals WHERE domain = 'finance' AND status = 'pending' LIMIT 1)`,
+    [PENDING_LIST_LIMIT]
+  );
+  await c.end();
+  const list = (await api(port, closer, '/proposals?status=pending')).json as any[];
+  assert.equal(list.length, PENDING_LIST_LIMIT);
+  assert.deepEqual(
+    list.filter(x => x.can_review).map(x => x.title ?? x.unit?.title),
+    ['결산 마감 일정 0', '결산 마감 일정 1'],
+    '검토할 수 있는 결산 제안 두 건이 앞에 있어야 한다'
+  );
+  assert.equal(list[0].can_review, true);
 });

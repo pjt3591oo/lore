@@ -49,7 +49,7 @@ const handlers: Record<string, Handler> = {
   },
 
   /** 판정 없이 반영됐거나 한꺼번에 가져온 단위의 관계를 다시 판정한다. 판정 서버가 돌아올 때까지 미룬다. */
-  async recheck(payload: { unit_id: string; version: number; proposal_id: string; since?: string; tries?: number }) {
+  async recheck(payload: { unit_id: string; version: number; proposal_id: string | null; since?: string; tries?: number }) {
     if ((await recheckUnit(payload)) === 'later') {
       const tries = (payload.tries ?? 0) + 1;
       await enqueue(null, 'recheck', { ...payload, tries }, Math.min(60, 2 ** tries) * 60_000);

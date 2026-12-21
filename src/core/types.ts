@@ -90,7 +90,8 @@ export interface Unit extends UnitExtra {
 export interface ReviewRequest {
   /** 이 단위와 어긋나는(또는 같은 대상을 다루는) 다른 단위 */
   by_unit: string;
-  proposal_id: string;
+  /** 요청을 만든 제안. 시행일 대체처럼 제안 없이 생긴 요청은 null */
+  proposal_id: string | null;
   reason: string;
   at: string;
   /** 반영한 뒤 다시 판정해서 붙은 요청(recheck). 없으면 다른 단위의 개정이 붙인 요청이다. */

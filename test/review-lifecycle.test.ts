@@ -162,3 +162,31 @@ test('요청을 만든 단위가 대체되면, 새 단위와 어긋날 때만 �
   assert.equal(await requestOf(E), null, 'E는 대체한 단위(30일)와 같은 말을 한다');
   assert.ok(D2);
 });
+
+test('요청이 한 칸이라 가려진 다른 모순은, 앞 요청을 거둘 때 다시 판정해 되살린다', async () => {
+  // X와 Y가 모두 F(30일)와 어긋나게 된다. F에는 요청이 하나만 붙는다.
+  const X = await make({ type: 'rule', title: '경조 휴가 최대 일수', summary: '경조 휴가는 최대 30일이다.', body: '경조 휴가는 최대 30일까지 쓴다.' });
+  const Y = await make({ type: 'rule', title: '경조 휴가 최대 일수 운영 기준', summary: '경조 휴가는 최대 30일이다.', body: '운영 기준상 경조 휴가는 최대 30일이다.' });
+  const F = await make({ type: 'procedure', title: '경조 휴가 신청 안내', summary: '경조 휴가는 최대 30일까지 신청한다.', body: '경조 휴가 신청은 최대 30일 범위에서 한다.' });
+  await embedded();
+  await idle();
+  await revise(X, 31);
+  await until(() => requestOf(F));
+  await idle();
+  await revise(Y, 32);
+  await idle();
+  const first = (await requestOf(F)).by_unit as string;
+  assert.ok([X, Y].includes(first));
+  const other = first === X ? Y : X;
+
+  // F의 요청을 만든 단위를 폐기한다. 다른 단위와는 여전히 어긋나므로 F는 재검토 대상으로 남아야 한다.
+  const dep = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'deprecate', target_id: first, reason: '폐지' } });
+  assert.equal((await decide(dep.json.proposal_id, { decision: 'approve' })).status, 200);
+  // 다시 판정은 F와 어긋나는 현행 단위를 모두 이유에 적는다(앞 테스트의 25일 단위도 어긋난다)
+  const req = await until(async () => {
+    const r = await requestOf(F);
+    return r && String(r.reason).includes(other) ? r : false;
+  });
+  assert.equal(req.recheck, true);
+  assert.ok(!String(req.reason).includes(first), '폐기된 단위는 이유에 없다');
+});

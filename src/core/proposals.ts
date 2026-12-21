@@ -1059,7 +1059,7 @@ async function judgeWide(cand: UnitInput, ids: string[]): Promise<Judgment[] | u
   return out;
 }
 
-export async function recheckUnit(job: { unit_id: string; version: number; proposal_id: string; since?: string }): Promise<'done' | 'later' | 'skipped'> {
+export async function recheckUnit(job: { unit_id: string; version: number; proposal_id: string | null; since?: string }): Promise<'done' | 'later' | 'skipped'> {
   const u = await readyToJudge(job);
   if (typeof u === 'string') return u;
   const cand = unitToInput(u);
@@ -1141,14 +1141,14 @@ export async function propagateRevision(job: { unit_id: string; version: number;
           [r.id, u.id, job.proposal_id, j.reason, new Date().toISOString()]
         );
       } else {
-        const w = await c.query(`UPDATE units SET review_requested = NULL WHERE id = $1 AND review_requested->>'by_unit' = $2 AND review_requested->>'proposal_id' IS NOT DISTINCT FROM $3 RETURNING id`, [
-          r.id,
-          u.id,
-          r.p
-        ]);
+        const w = await c.query<{ version: number }>(
+          `UPDATE units SET review_requested = NULL WHERE id = $1 AND review_requested->>'by_unit' = $2 AND review_requested->>'proposal_id' IS NOT DISTINCT FROM $3 RETURNING version`,
+          [r.id, u.id, r.p]
+        );
         if (w.rowCount) {
           withdrawn.push(r.id);
           await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: u.id, proposal_id: r.p, revision: job.proposal_id, why: 'revised', reason: j.reason });
+          await recheckAfterWithdraw(c, r.id, w.rows[0]!.version, job.proposal_id);
         }
       }
     }
@@ -1170,15 +1170,27 @@ export async function propagateRevision(job: { unit_id: string; version: number;
  * 단위가 현행에서 빠지면(폐기, 대체) 그 단위 때문에 붙은 재검토 요청을 거둔다. 현행이 아닌 단위와 어긋난다는 요청은 의미가 없고,
  * 그대로 두면 아무것과도 어긋나지 않는 단위가 계속 stale로 보인다. 대체한 단위와 어긋나면 승인 때 그 단위가 새로 요청을 붙인다.
  */
-async function withdrawRequestsFrom(c: Tx, id: string, actor: Actor, why: 'deprecated' | 'superseded'): Promise<void> {
+async function withdrawRequestsFrom(c: Tx, id: string, actor: Actor, why: 'deprecated' | 'superseded', proposalId: string | null): Promise<void> {
   const rows = (
-    await c.query<{ id: string; rq: ReviewRequest }>(
+    await c.query<{ id: string; version: number; rq: ReviewRequest }>(
       `WITH old AS (SELECT id, review_requested AS rq FROM units WHERE status = 'active' AND review_requested->>'by_unit' = $1 FOR UPDATE)
-       UPDATE units u SET review_requested = NULL FROM old WHERE u.id = old.id RETURNING u.id, old.rq`,
+       UPDATE units u SET review_requested = NULL FROM old WHERE u.id = old.id RETURNING u.id, u.version, old.rq`,
       [id]
     )
   ).rows;
-  for (const r of rows) await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: id, proposal_id: r.rq.proposal_id, why });
+  for (const r of rows) {
+    await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: id, proposal_id: r.rq.proposal_id, why });
+    await recheckAfterWithdraw(c, r.id, r.version, proposalId);
+  }
+}
+
+/**
+ * 재검토 요청은 단위마다 하나다. 요청이 붙어 있는 동안 다른 단위와의 모순은 새 요청으로 남지 못했을 수 있다
+ * (전파는 이미 요청이 있는 단위를 덮어쓰지 않는다). 요청을 거둔 단위는 다시 판정해, 다른 단위와 여전히 어긋나면 요청을 되살린다.
+ */
+async function recheckAfterWithdraw(c: Tx, id: string, version: number, proposalId: string | null): Promise<void> {
+  if (!judgeEnabled()) return;
+  await enqueue(c, 'recheck', { unit_id: id, version, proposal_id: proposalId, since: new Date().toISOString(), after_withdraw: true });
 }
 
 /** 단위를 다른 단위로 대체한다. 새 버전과 이력을 남긴다. */
@@ -1189,7 +1201,7 @@ async function supersedeUnit(c: Tx, id: string, byId: string, proposalId: string
     [id, byId, actor]
   );
   if (!r.rows[0]) throw new LoreError('conflict', `supersede 대상이 현행이 아니다: ${id}`, '');
-  await withdrawRequestsFrom(c, id, actor, 'superseded');
+  await withdrawRequestsFrom(c, id, actor, 'superseded', proposalId);
   const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [id])).rows[0];
   await c.query('INSERT INTO unit_versions (unit_id, version, snapshot, proposal_id) VALUES ($1,$2,$3,$4)', [id, r.rows[0].version, snap, proposalId]);
   await audit(c, actor, 'supersede', id, { proposal_id: proposalId, superseded_by: byId, version: r.rows[0].version });
@@ -1261,7 +1273,7 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
         pr.action === 'update' && patch.reviewed_at === undefined ? (humanReview ? today : cur.reviewed_at) : base.reviewed_at ?? today,
         base.review_interval_days ?? null, JSON.stringify(base.links ?? []), extra, version, author, buildSearchText({ ...full, tags: full.tags ?? [] }), humanReview]
     );
-    if ((base.status ?? 'active') !== 'active' && cur.status === 'active') await withdrawRequestsFrom(c, unitId, reviewer, base.status === 'superseded' ? 'superseded' : 'deprecated');
+    if ((base.status ?? 'active') !== 'active' && cur.status === 'active') await withdrawRequestsFrom(c, unitId, reviewer, base.status === 'superseded' ? 'superseded' : 'deprecated', pr.id);
   }
   const snap = (await c.query(`SELECT ${_internal.UNIT_COLUMNS} FROM units WHERE id = $1`, [unitId])).rows[0];
   await c.query('INSERT INTO unit_versions (unit_id, version, snapshot, proposal_id) VALUES ($1,$2,$3,$4)', [unitId, version, snap, pr.id]);

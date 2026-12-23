@@ -27,7 +27,7 @@ async function sql(q: string, params: unknown[] = []) {
   }
 }
 
-/** 연차 상한(최대 N일)·재택 일수(재택 주 N일)가 다르면 모순, 육아휴직끼리는 같은 내용, 아니면 관련 */
+/** 연차 상한(최대 N일)·재택 일수(재택 주 N일)·야근 식대(N원)가 다르면 모순, 육아휴직끼리는 같은 내용, 아니면 관련 */
 function fakeLlm(): Server {
   return createServer((req, res) => {
     let body = '';
@@ -42,6 +42,9 @@ function fakeLlm(): Server {
         const wfh = (t: string) => /재택 주 (\d+)일/.exec(t)?.[1];
         const w1 = wfh(candidate), w2 = wfh(text);
         if (w1 && w2 && w1 !== w2) return { id, relation: 'contradicts', reason: `재택 일수가 주 ${w1}일과 ${w2}일로 다르다.` };
+        const meal = (t: string) => /야근 식대 (\d+)원/.exec(t)?.[1];
+        const m1 = meal(candidate), m2 = meal(text);
+        if (m1 && m2 && m1 !== m2) return { id, relation: 'contradicts', reason: `야근 식대가 ${m1}원과 ${m2}원으로 다르다.` };
         // 육아휴직 이야기끼리는 같은 내용(옮겨 적은 사본)으로 본다
         if (candidate.includes('육아휴직') && text.includes('육아휴직')) return { id, relation: 'duplicate', reason: '둘 다 육아휴직 1년을 다룬다.' };
         return a && b && a !== b ? { id, relation: 'contradicts', reason: `연차 상한이 ${a}일과 ${b}일로 다르다.` } : { id, relation: 'related', reason: '같은 값이거나 다른 내용이다.' };
@@ -411,7 +414,11 @@ test('폐기된 단위의 내용을 links 없이 옮겨 적은 단위도 재검�
   const back = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: R, base_version: v, unit: { status: 'active' }, reason: '폐지 취소', sources: src } });
   assert.equal(back.status, 200, JSON.stringify(back.json));
   assert.equal((await decide(back.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
-  assert.equal(await requestOf(C), null);
+  // 사본 요청은 거둔다. 거둔 뒤 다시 판정해 "되살린 규정과 같은 대상"이라는 중복 요청이 새로 붙는 것은 맞다(작업 시점에 따라 붙는다).
+  assert.notEqual((await requestOf(C))?.copy, true);
+  const w = await sql(`SELECT detail FROM audit_log WHERE action = 'review_request_withdrawn' AND target = $1 ORDER BY at`, [C]);
+  assert.equal(w.at(-1)?.detail.by_unit, R);
+  assert.equal(w.at(-1)?.detail.why, 'restored');
 });
 
 test('유효 기간이 끝난 한시 규정이 붙인 모순 요청은 거두고, 다시 판정해도 그 규정으로는 붙이지 않는다', async () => {
@@ -449,4 +456,43 @@ test('유효 기간이 끝난 한시 규정이 붙인 모순 요청은 거두고
   assert.equal((await decide(up.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
   await idle();
   assert.equal(await requestOf(T), null);
+});
+
+test('유효 기간이 끝난 특례는 상시 규정을 고칠 때 모순 후보로 붙잡지 않는다', async () => {
+  const y = new Date().getUTCFullYear();
+  const today = (await sql(`SELECT (now() AT TIME ZONE 'Asia/Seoul')::date::text AS d`))[0].d as string;
+  const S = await make({ type: 'rule', title: '야근 식대 규정', summary: '야근 식대 10000원을 준다.', body: '21시 넘어 일하면 야근 식대 10000원을 준다.' });
+  const T = await make({ type: 'rule', title: '연말 결산 기간 야근 식대 특례', summary: '결산 기간에는 야근 식대 15000원을 준다.', body: '연말 결산 기간에는 야근 식대 15000원을 준다.', valid_until: `${y + 1}-01-15` });
+  await embedded();
+  await idle();
+  // 특례가 끝났다
+  await sql(`UPDATE units SET valid_until = $2::date - 2 WHERE id = $1`, [T, today]);
+  await sql(`UPDATE proposals SET created_at = created_at - interval '10 days' WHERE target_id = ANY($1)`, [[S, T]]);
+  await cliAsync(env, 'jobs');
+  await idle();
+  await sql(`UPDATE units SET review_requested = NULL WHERE id = ANY($1)`, [[S, T]]);
+  const ver = async () => (await sql(`SELECT version FROM units WHERE id = $1`, [S]))[0].version as number;
+
+  // 소유자가 뷰 페이지에서 상시 규정을 고친다: 끝난 특례와 다르다고 검토 큐에 붙잡지 않는다
+  const edit = await api(port, hr, `/units/${S}/edit`, { method: 'POST', body: { unit: { summary: '야근 식대 10000원을 준다. 영수증을 붙인다.', body: '21시 넘어 일하면 야근 식대 10000원을 준다. 영수증을 붙인다.' }, reason: '증빙 추가', base_version: await ver() } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.json));
+  assert.ok(!(edit.json.held_by ?? []).some((h: string) => h.includes(T)), JSON.stringify(edit.json.held_by));
+  assert.ok(!edit.json.checks.conflicts.includes(T));
+
+  // 검토를 거치는 수정도 끝난 특례 때문에 확인(acknowledge_conflicts)을 요구하지 않고, 특례에 요청을 붙이지 않는다
+  const p = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: S, base_version: await ver(), unit: { summary: '야근 식대 10000원을 준다(영수증 필요).' }, reason: '요약 보강', sources: src } });
+  assert.equal(p.status, 200, JSON.stringify(p.json));
+  const d = await decide(p.json.proposal_id, { decision: 'approve' });
+  assert.equal(d.status, 200, JSON.stringify(d.json));
+  await idle();
+  assert.equal(await requestOf(T), null);
+
+  // 시행 중인 특례는 여전히 붙잡는다
+  const T2 = await make({ type: 'rule', title: '신년 행사 기간 야근 식대 특례', summary: '행사 기간에는 야근 식대 12000원을 준다.', body: '신년 행사 기간에는 야근 식대 12000원을 준다.', valid_until: `${y + 1}-12-31` });
+  await embedded();
+  await idle();
+  await sql(`UPDATE units SET review_requested = NULL WHERE id = ANY($1)`, [[S, T2]]);
+  const held = await api(port, hr, `/units/${S}/edit`, { method: 'POST', body: { unit: { summary: '야근 식대 10000원을 준다. 영수증 원본을 붙인다.', body: '21시 넘어 일하면 야근 식대 10000원을 준다. 영수증 원본을 붙인다.' }, reason: '증빙 보강', base_version: await ver() } });
+  assert.equal(held.json.status, 'pending', JSON.stringify(held.json));
+  assert.ok(held.json.checks.conflicts.includes(T2));
 });

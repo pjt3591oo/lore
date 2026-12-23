@@ -121,7 +121,8 @@ function CheckBadges({ checks, outdated }: { checks: any; outdated?: boolean }) 
     <Flex gap="1" wrap="wrap">
       {checks.duplicates?.length > 0 && <Badge color="amber">중복 후보 {checks.duplicates.length}</Badge>}
       {checks.conflicts?.length > 0 && <Badge color="amber">충돌 후보 {checks.conflicts.length}</Badge>}
-      {checks.judgments?.some((j: any) => j.relation === 'contradicts') && <Badge color="red">모순 판정</Badge>}
+      {/* 유효 기간이 끝난 단위와의 모순처럼 후보에서 뺀 판정은 배지로 내지 않는다 */}
+      {checks.judgments?.some((j: any) => j.relation === 'contradicts' && checks.conflicts?.includes(j.id)) && <Badge color="red">모순 판정</Badge>}
       {checks.pending?.length > 0 && <Badge color="amber">대기 중인 다른 제안 {checks.pending.length}</Badge>}
       {checks.referenced_by?.length > 0 && <Badge color="amber">참조하는 단위 {checks.referenced_by.length}</Badge>}
       {checks.warnings?.length > 0 && <Badge color="amber">확인할 점 {checks.warnings.length}</Badge>}
@@ -298,6 +299,9 @@ export function ReviewDetail() {
                           {dismissed.map((j: any) => (
                             <Text as="div" size="1" key={j.id}>
                               <RLink to={`/units/${j.id}`}>{r.related?.[j.id]?.title ?? j.id}</RLink> <Muted size="1">{RELATION_LABEL[j.relation] ?? j.relation}</Muted>
+                              {['contradicts', 'duplicate'].includes(j.relation) && r.related?.[j.id]?.valid_until && r.related[j.id].valid_until < new Date().toLocaleDateString('en-CA') && (
+                                <Muted size="1"> · 유효 기간이 {r.related[j.id].valid_until}에 끝나 후보에서 뺐다</Muted>
+                              )}
                             </Text>
                           ))}
                         </Flex>

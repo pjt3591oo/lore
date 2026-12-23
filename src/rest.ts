@@ -157,10 +157,10 @@ export function restApi(): Hono<Env> {
     const after = pr.action === 'deprecate' ? { ...current, status: 'deprecated' } : { ...(current ?? {}), ...(pr.unit ?? {}) };
     const domains = await loadDomains();
     // 자동 검사가 가리키는 단위의 제목과 요약(검토자가 나란히 비교한다)
-    const related: Record<string, { title: string; summary: string; status: string; domain: string }> = {};
+    const related: Record<string, { title: string; summary: string; status: string; domain: string; valid_until?: string | null }> = {};
     for (const uid of new Set([...pr.checks.duplicates, ...pr.checks.conflicts, ...pr.checks.referenced_by, ...(pr.checks.judgments ?? []).map(j => j.id)])) {
       const u = await getUnit(p, uid);
-      if (u) related[uid] = { title: u.title, summary: u.summary, status: u.status, domain: u.domain };
+      if (u) related[uid] = { title: u.title, summary: u.summary, status: u.status, domain: u.domain, valid_until: u.valid_until ?? null };
     }
     return c.json({
       proposal: pr,

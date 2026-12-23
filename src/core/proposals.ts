@@ -391,7 +391,19 @@ async function judgeSimilar(
     else if (r === undefined && sim.duplicates.includes(id)) dup.add(id);
   }
   for (const c of conf) dup.delete(c);
-  return { duplicates: [...dup], conflicts: [...conf], judgments, ...(sim.degraded ? { degraded: true } : {}) };
+  // 유효 기간이 끝난 단위와 겹치거나 어긋나는 것은 지금 문제가 아니다. 판정(judgments)에는 참고로 남기되 후보로는 내지 않는다.
+  // 그러지 않으면 한시 특례가 끝난 뒤에도 상시 규정을 고칠 때마다 확인을 요구하고, 소유자가 직접 고친 것도 검토 큐에 붙잡혔다.
+  const today = localDate();
+  const all = [...dup, ...conf];
+  const gone = expired(candidate, today)
+    ? new Set(all)
+    : new Set(all.length ? (await db().query<{ id: string }>(`SELECT id FROM units WHERE id = ANY($1) AND valid_until < $2::date`, [all, today])).rows.map(r => r.id) : []);
+  return {
+    duplicates: [...dup].filter(x => !gone.has(x)),
+    conflicts: [...conf].filter(x => !gone.has(x)),
+    judgments,
+    ...(sim.degraded ? { degraded: true } : {})
+  };
 }
 
 /** 운영 시작일: LORE_LAUNCH_DATE, 없으면 처음 마이그레이션할 때 DB에 남긴 날 */

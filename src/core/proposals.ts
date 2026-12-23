@@ -893,7 +893,8 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
       // 내용이 그대로인 수정(재검토 확인 등)은 다른 단위에 요청을 붙이지 않는다. 요청이 서로 오가며 번지는 것을 막는다.
       const CONTENT = ['title', 'summary', 'body', 'valid_from', 'valid_until', ...EXTRA_FIELDS[candidate.type]] as const;
       const changed = pr.action === 'create' || CONTENT.some(k => stableJson((candidate as any)[k] ?? null) !== stableJson((current as any)?.[k] ?? null));
-      if (changed) contradicting = (sim.judgments ?? []).filter(j => j.relation === 'contradicts' && stillActive.includes(j.id));
+      // 유효 기간이 이미 끝난 내용은 지금 어느 단위와도 어긋나지 않는다(끝난 한시 규정을 고쳐도 다른 단위에 요청을 붙이지 않는다)
+      if (changed && !expired(candidate)) contradicting = (sim.judgments ?? []).filter(j => j.relation === 'contradicts' && stillActive.includes(j.id));
       // 승인 때 판정은 가까운 단위 몇 개(JUDGE_MAX_UNITS)만 본다. 같은 값을 옮겨 적은 단위가 더 많으면 나머지는 반영한 뒤 전파 작업이 본다.
       // LLM이 실패해 아무것도 판정하지 못한 경우도 같다. 가져오기(recheck)는 단위 자신을 다시 판정하므로 따로 하지 않는다.
       if (changed && !recheck) {
@@ -925,10 +926,11 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     for (const j of contradicting) {
       const req: ReviewRequest = { by_unit: unitId, proposal_id: pr.id, reason: j.reason, at: new Date().toISOString() };
       // 판정한 뒤 그 단위가 고쳐졌으면 옛 내용에 대한 판정이다. 붙이지 않는다(반영되면 전파 작업이 지금 내용으로 다시 본다).
-      const r = await c.query(`UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND ($3::int IS NULL OR version = $3) RETURNING id`, [
+      const r = await c.query(`UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND ($3::int IS NULL OR version = $3) AND ${IN_EFFECT_OR_LATER('$4')} RETURNING id`, [
         j.id,
         JSON.stringify(req),
-        j.version ?? null
+        j.version ?? null,
+        localDate()
       ]);
       if (r.rowCount) await audit(c, actor, 'review_requested', j.id, { ...req });
     }
@@ -1101,8 +1103,14 @@ export async function recheckUnit(job: { unit_id: string; version: number; propo
   const found = (sim.judgments ?? []).filter(j => j.relation === 'contradicts' || j.relation === 'duplicate');
   const ids = found.map(j => j.id);
   // 현행이고, 이 단위 때문에 이미 재검토 요청을 받은 단위가 아니어야 한다(승인 때 이미 붙었다)
-  const others = ids.length
-    ? (await db().query<{ id: string; by: string | null }>(`SELECT id, review_requested->>'by_unit' AS by FROM units WHERE id = ANY($1) AND status = 'active'`, [ids])).rows
+  // 유효 기간이 끝난 단위와 어긋나는 것은 문제가 아니다(끝난 한시 규정이 붙인 요청을 거둔 뒤 다시 붙이지 않는다)
+  const others = ids.length && !expired(u)
+    ? (
+        await db().query<{ id: string; by: string | null }>(`SELECT id, review_requested->>'by_unit' AS by FROM units WHERE id = ANY($1) AND status = 'active' AND ${IN_EFFECT_OR_LATER('$2')}`, [
+          ids,
+          localDate()
+        ])
+      ).rows
     : [];
   const flag = found
     .filter(j => others.some(o => o.id === j.id && o.by !== u.id))
@@ -1156,7 +1164,7 @@ export async function propagateRevision(job: { unit_id: string; version: number;
   const judgments = ids.length ? await judgeWide(unitToInput(u), ids) : [];
   if (!judgments) return 'later';
   const staleIds = new Set(stale.map(r => r.id));
-  const contradicting = judgments.filter(j => j.relation === 'contradicts' && !staleIds.has(j.id));
+  const contradicting = expired(u) ? [] : judgments.filter(j => j.relation === 'contradicts' && !staleIds.has(j.id));
   const actor: Actor = { kind: 'system', user: null } as Actor;
   return tx(async (c): Promise<'done'> => {
     const flagged: string[] = [];
@@ -1189,8 +1197,8 @@ export async function propagateRevision(job: { unit_id: string; version: number;
       // 다른 개정이 붙인 요청은 덮어쓰지 않는다(그 단위는 이미 재검토 대상이다)
       // 판정하는 사이(배치마다 수 초씩) 그 단위가 고쳐졌으면 옛 내용에 대한 판정이라 붙이지 않는다
       const r = await c.query(
-        `UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND review_requested IS NULL AND ($3::int IS NULL OR version = $3) RETURNING id`,
-        [j.id, JSON.stringify(req), j.version ?? null]
+        `UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND review_requested IS NULL AND ($3::int IS NULL OR version = $3) AND ${IN_EFFECT_OR_LATER('$4')} RETURNING id`,
+        [j.id, JSON.stringify(req), j.version ?? null, localDate()]
       );
       if (r.rowCount) {
         flagged.push(j.id);
@@ -1292,6 +1300,43 @@ async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: str
   await audit(c, actor, 'review_requested', id, { ...rq });
 }
 
+/** 유효 기간이 끝났다(오늘은 valid_until 다음 날 이후다) */
+function expired(u: { valid_until?: string | null }, today = localDate()): boolean {
+  return !!u.valid_until && u.valid_until < today;
+}
+/** 유효 기간이 끝나지 않은 단위만 고르는 SQL 조건(param은 오늘 날짜 자리) */
+const IN_EFFECT_OR_LATER = (param: string) => `(valid_until IS NULL OR valid_until >= ${param}::date)`;
+
+/**
+ * 유효 기간이 끝난 현행 단위가 다른 단위에 붙인 모순·중복 요청을 거둔다. 작업자가 주기적으로 부른다.
+ * 한시 규정(예: 한파 기간 주 2일 재택)은 상시 규정(주 1일)과 어긋난다고 판정돼 상시 규정에 요청을 붙인다. 특례가 끝나면
+ * 상시 규정은 다시 맞는데 요청은 남아, 에이전트가 "바뀐 쪽(끝난 특례)이 최신일 가능성이 크다"고 안내했다.
+ * 기대는 단위에 붙인 요청(depends_on)은 기간이 끝나 생긴 것이라 그대로 둔다. 시행일 대체가 예약된 단위는 대체할 때 거둔다.
+ */
+export async function withdrawExpiredRequests(today = localDate()): Promise<number> {
+  return tx(async c => {
+    const rows = (
+      await c.query<{ id: string; version: number; rq: ReviewRequest }>(
+        `WITH old AS (
+           SELECT u.id, u.review_requested AS rq FROM units u JOIN units e ON e.id = u.review_requested->>'by_unit'
+            WHERE u.status = 'active' AND COALESCE(u.review_requested->>'relation', '') <> 'depends_on'
+              AND e.status = 'active' AND e.valid_until < $1::date
+              AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'supersede_at' AND j.status IN ('queued','running') AND j.payload->>'unit_id' = e.id)
+            FOR UPDATE OF u SKIP LOCKED)
+         UPDATE units u SET review_requested = NULL FROM old WHERE u.id = old.id RETURNING u.id, u.version, old.rq`,
+        [today]
+      )
+    ).rows;
+    const actor: Actor = { kind: 'system', user: null } as Actor;
+    for (const r of rows) {
+      await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: r.rq.by_unit, proposal_id: r.rq.proposal_id, why: 'expired' });
+      // 요청이 한 칸이라 가려져 있던 다른 모순을 다시 찾는다
+      await recheckAfterWithdraw(c, r.id, r.version, r.rq.proposal_id ?? null, actor);
+    }
+    return rows.length;
+  });
+}
+
 /**
  * 유효 기간이 끝난 현행 단위에 기대는(depends_on·part_of·example_of) 현행 단위에 재검토 요청을 붙인다. 작업자가 주기적으로 부른다.
  * 한시 규정이 끝나면 그 규정에 기대던 절차는 아무 표시 없이 현행으로 남았다(폐기·대체만 기대는 단위에 알렸다).
@@ -1379,8 +1424,8 @@ export async function sweepRetired(job: { unit_id: string; version: number; prop
         copy: true
       };
       const r = await c.query(
-        `UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND review_requested IS NULL AND ($3::int IS NULL OR version = $3) RETURNING id`,
-        [j.id, JSON.stringify(rq), j.version ?? null]
+        `UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND review_requested IS NULL AND ($3::int IS NULL OR version = $3) AND ${IN_EFFECT_OR_LATER('$4')} RETURNING id`,
+        [j.id, JSON.stringify(rq), j.version ?? null, localDate()]
       );
       if (r.rowCount) {
         flagged.push(j.id);

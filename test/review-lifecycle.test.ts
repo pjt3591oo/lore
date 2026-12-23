@@ -27,7 +27,7 @@ async function sql(q: string, params: unknown[] = []) {
   }
 }
 
-/** 연차 상한(최대 N일)이 다르면 모순, 육아휴직끼리는 같은 내용, 아니면 관련 */
+/** 연차 상한(최대 N일)·재택 일수(재택 주 N일)가 다르면 모순, 육아휴직끼리는 같은 내용, 아니면 관련 */
 function fakeLlm(): Server {
   return createServer((req, res) => {
     let body = '';
@@ -38,6 +38,10 @@ function fakeLlm(): Server {
       const cap = (t: string) => /최대 (\d+)일/.exec(t)?.[1];
       const judgments = units.map(({ id, text }) => {
         const a = cap(candidate), b = cap(text);
+        // 재택 일수(재택 주 N일)가 다르면 모순
+        const wfh = (t: string) => /재택 주 (\d+)일/.exec(t)?.[1];
+        const w1 = wfh(candidate), w2 = wfh(text);
+        if (w1 && w2 && w1 !== w2) return { id, relation: 'contradicts', reason: `재택 일수가 주 ${w1}일과 ${w2}일로 다르다.` };
         // 육아휴직 이야기끼리는 같은 내용(옮겨 적은 사본)으로 본다
         if (candidate.includes('육아휴직') && text.includes('육아휴직')) return { id, relation: 'duplicate', reason: '둘 다 육아휴직 1년을 다룬다.' };
         return a && b && a !== b ? { id, relation: 'contradicts', reason: `연차 상한이 ${a}일과 ${b}일로 다르다.` } : { id, relation: 'related', reason: '같은 값이거나 다른 내용이다.' };
@@ -408,4 +412,41 @@ test('폐기된 단위의 내용을 links 없이 옮겨 적은 단위도 재검�
   assert.equal(back.status, 200, JSON.stringify(back.json));
   assert.equal((await decide(back.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
   assert.equal(await requestOf(C), null);
+});
+
+test('유효 기간이 끝난 한시 규정이 붙인 모순 요청은 거두고, 다시 판정해도 그 규정으로는 붙이지 않는다', async () => {
+  const y = new Date().getUTCFullYear();
+  const today = (await sql(`SELECT (now() AT TIME ZONE 'Asia/Seoul')::date::text AS d`))[0].d as string;
+  const S = await make({ type: 'rule', title: '재택근무 규정', summary: '재택 주 1일까지 한다.', body: '팀장 승인을 받아 재택 주 1일까지 한다.' });
+  const T = await make({ type: 'rule', title: '한파 기간 재택근무 특례', summary: '한파 기간에는 재택 주 2일까지 한다.', body: '12월부터 2월까지는 재택 주 2일까지 한다.', valid_until: `${y + 1}-02-28` });
+  const D = await make({ type: 'procedure', title: '한파 특례 재택 신청', summary: '특례 재택은 근태 시스템에서 신청한다.', body: '특례 재택은 근태 시스템에서 신청한다.', links: [{ rel: 'depends_on', target_id: T }] });
+  await embedded();
+  await idle();
+  assert.equal((await until(() => requestOf(S))).by_unit, T, '특례가 시행 중인 동안에는 상시 규정과 어긋난다');
+
+  // 시간이 흘러 특례가 끝났다(그 전에 만든 제안들이다)
+  await sql(`UPDATE units SET valid_until = $2::date - 2 WHERE id = $1`, [T, today]);
+  await sql(`UPDATE proposals SET created_at = created_at - interval '10 days' WHERE target_id = ANY($1)`, [[S, T, D]]);
+  const since = (await sql(`SELECT now()::text AS t`))[0].t;
+  await cliAsync(env, 'jobs');
+  assert.equal(await requestOf(S), null, '끝난 특례와 어긋나는 것은 문제가 아니다');
+  const w = await sql(`SELECT detail FROM audit_log WHERE action = 'review_request_withdrawn' AND target = $1 AND at >= $2`, [S, since]);
+  assert.equal(w[0]?.detail.why, 'expired');
+  // 거둔 뒤 다시 판정해도(가려진 다른 모순 찾기) 끝난 특례로는 다시 붙이지 않는다
+  await until(async () => (await sql(`SELECT 1 FROM audit_log WHERE action = 'rechecked' AND target = $1 AND at >= $2`, [S, since])).length > 0);
+  await cliAsync(env, 'jobs');
+  assert.equal(await requestOf(S), null);
+  // 특례에 기대는 절차는 기간이 끝났다는 요청을 받는다(거두지 않는다)
+  const dr = await requestOf(D);
+  assert.equal(dr?.by_unit, T);
+  assert.equal(dr.relation, 'depends_on');
+
+  // 상시 규정을 고쳐도 끝난 특례에는 요청을 붙이지 않는다(준비할 때 S의 전파가 시행 중이던 T에 붙인 요청은 비운다)
+  await sql(`UPDATE units SET review_requested = NULL WHERE id = $1`, [T]);
+  const v = (await sql(`SELECT version FROM units WHERE id = $1`, [S]))[0].version;
+  const up = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: S, base_version: v, unit: { body: '팀장 승인을 받아 재택 주 1일까지 한다. 전날까지 신청한다.' }, reason: '신청 기한 추가', sources: src } });
+  assert.equal(up.status, 200, JSON.stringify(up.json));
+  assert.equal((await decide(up.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
+  await idle();
+  assert.equal(await requestOf(T), null);
 });

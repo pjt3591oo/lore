@@ -193,3 +193,42 @@ test('단위를 바로 읽어도(lore_read) 오늘 시행 중인지(in_effect)�
   assert.equal(d.linked.find((l: any) => l.id === E)?.valid_until, (await sql(`SELECT valid_until::text v FROM units WHERE id = $1`, [E]))[0].v);
   assert.equal('in_effect' in d.linked.find((l: any) => l.id === P), false);
 });
+
+test('유효 기간이 끝난 단위에 새로 기대는 제안은 경고를 받는다(이미 걸려 있던 링크는 수정을 붙잡지 않는다)', async () => {
+  const sql = async (q: string, params: unknown[] = []) => {
+    const c = new pg.Client({ connectionString: TEST_DB });
+    await c.connect();
+    try {
+      return (await c.query(q, params)).rows;
+    } finally {
+      await c.end();
+    }
+  };
+  const propose = (unit: Record<string, unknown>) =>
+    api(port, hr, '/proposals', { method: 'POST', body: { action: 'create', reason: '등록', sources: src, unit: { owner: 'people-team', domain: 'hr', ...unit } } });
+  const approve = async (unit: Record<string, unknown>) => {
+    const p = await propose(unit);
+    assert.equal(p.status, 200, JSON.stringify(p.json));
+    const d = await api(port, hr, `/proposals/${p.json.proposal_id}/decision`, { method: 'POST', body: { decision: 'approve', acknowledge_conflicts: true } });
+    assert.equal(d.status, 200, JSON.stringify(d.json));
+    return d.json.unit_id as string;
+  };
+  const y = new Date().getUTCFullYear();
+  const E = await approve({ type: 'rule', title: '연말 휴무 특례', summary: '연말에는 이틀 더 쉰다.', body: '연말에는 이틀 더 쉰다.', valid_until: `${y + 1}-01-02` });
+  const D = await approve({ type: 'procedure', title: '연말 휴무 신청', summary: '연말 휴무는 근태 시스템에서 신청한다.', body: '연말 휴무는 근태 시스템에서 신청한다.', links: [{ rel: 'depends_on', target_id: E }] });
+  await sql(`UPDATE units SET valid_until = $2::date - 1 WHERE id = $1`, [E, localDate()]);
+  const warned = (r: any) => (r.json.checks.warnings as string[]).some(w => w.includes(E) && w.includes('유효 기간'));
+
+  // 끝난 특례에 기대는 새 절차: 제안자와 검토자가 알아야 한다
+  const p = await propose({ type: 'procedure', title: '연말 휴무 사후 정산', summary: '연말 휴무는 다음 달에 정산한다.', body: '연말 휴무는 다음 달 근태 마감 때 정산한다.', links: [{ rel: 'depends_on', target_id: E }] });
+  assert.equal(p.status, 200, JSON.stringify(p.json));
+  assert.ok(warned(p), JSON.stringify(p.json.checks.warnings));
+  // 관련(related)으로만 이은 것은 기대는 것이 아니다
+  const r = await propose({ type: 'fact', title: '연말 휴무 역사', summary: '연말 휴무 특례는 몇 해 전 생겼다.', body: '연말 휴무 특례는 몇 해 전 생겼다.', links: [{ rel: 'related', target_id: E }] });
+  assert.equal(warned(r), false);
+  // 이미 걸려 있던 링크는 소유자 수정을 붙잡지 않는다("지금 내용이 맞다" 확인도 바로 반영된다)
+  const v = (await sql(`SELECT version FROM units WHERE id = $1`, [D]))[0].version;
+  const edit = await api(port, hr, `/units/${D}/edit`, { method: 'POST', body: { unit: {}, reason: '재검토: 지금 내용이 맞다', base_version: v } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.json));
+  assert.equal(edit.json.status, 'approved', JSON.stringify(edit.json.held_by));
+});

@@ -219,8 +219,7 @@ test('기대던 단위가 폐기된 재검토 요청은 내보내고 다시 가�
   assert.equal(await got(D), null, '내보낼 때 요청이 없던 단위에 새로 붙이지 않는다');
 });
 
-// 57차에서 찾은 문제의 재현. 아직 고치지 않아 실패하므로 todo로 둔다(전체 테스트를 깨지 않는다). 고치면 todo를 뗀다.
-test('사람이 쓴 파일(id 없음)은 같은 제목의 대체된 단위가 아니라 현행 단위를 고친다', { todo: '가져오기가 같은 제목의 대체된 단위를 고친다(57차, 미해결)' }, async () => {
+test('사람이 쓴 파일(id 없음)은 같은 제목의 대체된 단위가 아니라 현행 단위를 고친다', async () => {
   const OLD = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FD1';
   const NEW = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FD2';
   const title = '출장비 정산 기한';

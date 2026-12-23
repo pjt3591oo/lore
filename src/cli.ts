@@ -87,7 +87,13 @@ async function findExisting(unit: Record<string, any>): Promise<Unit | undefined
       ? await db().query(`SELECT id FROM units WHERE type = 'skill' AND extra->>'skill_name' = $1`, [unit.skill_name])
       : unit.type === 'prompt'
         ? await db().query(`SELECT id FROM units WHERE type = 'prompt' AND extra->>'prompt_name' = $1`, [unit.prompt_name])
-        : await db().query(`SELECT id FROM units WHERE type = $1 AND domain = $2 AND title = $3 ORDER BY created_at LIMIT 1`, [unit.type, unit.domain, unit.title]);
+        : // 같은 제목이 여럿이면 현행 단위를 고른다. 같은 제목의 새 단위가 옛 단위를 대체했으면 먼저 만든 옛 단위를 고쳐,
+          // 현행 단위는 그대로인 채 "수정 1"로 보고됐다.
+          await db().query(`SELECT id FROM units WHERE type = $1 AND domain = $2 AND title = $3 ORDER BY (status = 'active') DESC, created_at LIMIT 1`, [
+            unit.type,
+            unit.domain,
+            unit.title
+          ]);
   return q.rows[0] ? getUnit(SYSTEM, q.rows[0].id) : undefined;
 }
 
@@ -128,6 +134,14 @@ async function importDir(dir: string, defaultOwner?: string) {
           if (replacedOn?.id && replacedOn?.date) schedules.push({ file, unitId: existing.id, by: String(replacedOn.id), date: String(replacedOn.date instanceof Date ? replacedOn.date.toISOString().slice(0, 10) : replacedOn.date) });
           return;
         }
+      }
+      // id 없이 제목·이름으로 찾은 단위가 현행이 아니면 몰래 고치지 않는다(파일은 현행 지식을 적었다고 보는 것이 자연스럽다).
+      // 그 단위를 고치려면 id를, 되살리려면 status: active를 적게 한다.
+      if (existing && typeof unit.id !== 'string' && existing.status !== 'active' && unit.status === undefined) {
+        problems.push(
+          `${file}: 같은 ${unit.type === 'skill' || unit.type === 'prompt' ? '이름' : '제목'}의 단위 ${existing.id}가 현행이 아니다(${existing.status}). 그 단위를 고치려면 파일에 id를, 되살리려면 status: active를 적는다`
+        );
+        return;
       }
       // 내보낸 파일의 id가 이 DB에 없으면 그 id로 만든다. 그래야 다른 단위의 superseded_by와 links가 이어진다.
       const keepId = !existing && typeof unit.id === 'string' && /^ku_[0-9A-Z]{26}$/.test(unit.id) ? unit.id : undefined;

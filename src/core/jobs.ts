@@ -3,7 +3,7 @@ import { db } from '../db.js';
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
 import { enqueue } from './audit.js';
 import { config } from '../config.js';
-import { applyScheduledSupersede, flagExpiredDependencies, propagateRevision, recheckUnit, sweepRetired } from './proposals.js';
+import { applyScheduledSupersede, flagExpiredDependencies, propagateRevision, recheckUnit, sweepRetired, withdrawExpiredRequests } from './proposals.js';
 import { lookup } from 'node:dns/promises';
 import { BlockList } from 'node:net';
 import { zonedMidnight } from './util.js';
@@ -185,7 +185,8 @@ export async function repairJobs(): Promise<void> {
           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'embed' AND j.status IN ('queued','running','failed') AND j.payload->>'unit_id' = u.id)`
     );
   }
-  // 유효 기간이 끝난 단위에 기대는 단위에 알린다(날짜가 바뀌는 것은 이벤트가 없어 주기적으로 본다)
+  // 유효 기간이 끝난 단위가 붙인 모순 요청은 거두고, 그 단위에 기대는 단위에는 알린다(날짜가 바뀌는 것은 사건이 없어 주기적으로 본다)
+  await withdrawExpiredRequests();
   await flagExpiredDependencies();
   await purgeOld();
 }

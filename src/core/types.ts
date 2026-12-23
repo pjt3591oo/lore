@@ -96,8 +96,10 @@ export interface ReviewRequest {
   at: string;
   /** 반영한 뒤 다시 판정해서 붙은 요청(recheck). 없으면 다른 단위의 개정이 붙인 요청이다. */
   recheck?: boolean;
-  /** depends_on: 이 단위가 links로 기대던 단위(by_unit)가 폐기·대체됐다 */
+  /** depends_on: 이 단위가 links로 기대던 단위(by_unit)가 폐기·대체됐거나 유효 기간이 끝났다 */
   relation?: 'contradicts' | 'duplicate' | 'depends_on';
+  /** depends_on과 함께: links는 없지만 폐기된 단위(by_unit)와 같은 대상을 같은 내용으로 다룬다(옮겨 적은 사본) */
+  copy?: boolean;
 }
 
 export interface SearchHit {

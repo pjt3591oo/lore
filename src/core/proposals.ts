@@ -1337,6 +1337,61 @@ export async function flagExpiredDependencies(today = localDate()): Promise<numb
   });
 }
 
+/**
+ * 폐기된 단위의 사본 찾기(retire_sweep 작업): 폐기된 단위의 마지막 내용과 같은 대상을 같은 내용으로 다루는(duplicate)
+ * 현행 단위에 재검토 요청(relation: depends_on, copy: true)을 붙인다. 규정을 없애도 그 규정을 옮겨 적은 안내·절차는
+ * 남은 단위 어느 것과도 어긋나지 않아 모순 판정에 걸리지 않고, links가 없으면 기대는 단위로도 알 수 없었다.
+ * 어긋나는(contradicts) 단위는 붙이지 않는다(폐기된 규정과 다른 말을 하는 단위는 그 규정을 대신하는 쪽일 수 있다).
+ * 그사이 다시 현행이 됐거나 고쳐졌으면 건너뛴다.
+ */
+export async function sweepRetired(job: { unit_id: string; version: number; proposal_id: string | null; since?: string }): Promise<'done' | 'later' | 'skipped'> {
+  if (!judgeEnabled()) return 'skipped';
+  if (job.since && Date.now() - Date.parse(job.since) > RECHECK_GIVE_UP_MS) throw new Error(`${job.unit_id}: 7일 동안 폐기된 단위의 사본을 찾지 못했다(LLM·임베딩 서버를 확인한다)`);
+  const row = (await db().query(`SELECT status, version FROM units WHERE id = $1`, [job.unit_id])).rows[0];
+  if (!row || row.status !== 'deprecated' || row.version !== job.version) return 'skipped';
+  if (embeddingsEnabled()) {
+    const pending = (
+      await db().query(
+        `SELECT 1 FROM units WHERE status = 'active' AND embedded_version IS DISTINCT FROM version AND updated_at > now() - ($1 || ' minutes')::interval LIMIT 1`,
+        [String(RECHECK_EMBED_WAIT_MINUTES)]
+      )
+    ).rowCount;
+    if (pending) return 'later';
+  }
+  const u = await getUnit({ user: AUTO_REVIEWER, groups: [], scopes: ['read'], auth: 'system' }, job.unit_id);
+  if (!u) return 'skipped';
+  // 이미 이 단위 때문에 요청을 받은 단위(links로 기대던 단위)는 다시 묻지 않는다
+  const already = (await db().query<{ id: string }>(`SELECT id FROM units WHERE status = 'active' AND review_requested->>'by_unit' = $1`, [u.id])).rows.map(r => r.id);
+  const ids = await wideCandidates(u, new Set(already));
+  const judgments = ids.length ? await judgeWide(unitToInput(u), ids) : [];
+  if (!judgments) return 'later';
+  const copies = judgments.filter(j => j.relation === 'duplicate');
+  const actor: Actor = { kind: 'system', user: null } as Actor;
+  return tx(async (c): Promise<'done'> => {
+    const flagged: string[] = [];
+    for (const j of copies) {
+      const rq: ReviewRequest = {
+        by_unit: u.id,
+        proposal_id: job.proposal_id,
+        reason: `같은 대상을 같은 내용으로 다루던 단위 '${u.title}'(${u.id})가 폐기됐다. 이 단위도 아직 유효한지 확인한다. (${j.reason})`,
+        at: new Date().toISOString(),
+        relation: 'depends_on',
+        copy: true
+      };
+      const r = await c.query(
+        `UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND review_requested IS NULL AND ($3::int IS NULL OR version = $3) RETURNING id`,
+        [j.id, JSON.stringify(rq), j.version ?? null]
+      );
+      if (r.rowCount) {
+        flagged.push(j.id);
+        await audit(c, actor, 'review_requested', j.id, { ...rq });
+      }
+    }
+    await audit(c, actor, 'retire_swept', u.id, { proposal_id: job.proposal_id, version: job.version, judged: judgments.length, flagged });
+    return 'done';
+  });
+}
+
 /** 폐기됐던 단위가 다시 현행이 되거나 끝난 유효 기간이 늘어나면, 그 때문에 기대는 단위에 붙였던 요청을 거둔다 */
 async function withdrawDependencyRequests(c: Tx, id: string, actor: Actor, proposalId: string, why: 'restored' | 'extended' = 'restored'): Promise<void> {
   const rows = (
@@ -1449,6 +1504,9 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
       const why = base.status === 'superseded' ? 'superseded' : 'deprecated';
       await withdrawRequestsFrom(c, unitId, reviewer, why, pr.id);
       await flagDependents(c, unitId, reviewer, why, pr.id, base.superseded_by ?? undefined);
+      // 폐기(대체 없이)된 단위의 내용을 links 없이 옮겨 적은 단위는 아무것과도 어긋나지 않아 판정에 걸리지 않는다.
+      // 반영한 뒤 그 내용으로 넓게 찾아, 같은 대상을 같은 내용으로 다루는(duplicate) 현행 단위에 알린다.
+      if (why === 'deprecated' && judgeEnabled()) await enqueue(c, 'retire_sweep', { unit_id: unitId, version, proposal_id: pr.id, since: new Date().toISOString() });
     } else if ((base.status ?? 'active') === 'active' && cur.status !== 'active') {
       await withdrawDependencyRequests(c, unitId, reviewer, pr.id);
     } else if ((base.status ?? 'active') === 'active' && cur.valid_until && cur.valid_until < today && !(base.valid_until && base.valid_until < today)) {

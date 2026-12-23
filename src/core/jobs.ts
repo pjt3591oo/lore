@@ -3,7 +3,7 @@ import { db } from '../db.js';
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
 import { enqueue } from './audit.js';
 import { config } from '../config.js';
-import { applyScheduledSupersede, flagExpiredDependencies, propagateRevision, recheckUnit } from './proposals.js';
+import { applyScheduledSupersede, flagExpiredDependencies, propagateRevision, recheckUnit, sweepRetired } from './proposals.js';
 import { lookup } from 'node:dns/promises';
 import { BlockList } from 'node:net';
 import { zonedMidnight } from './util.js';
@@ -61,6 +61,14 @@ const handlers: Record<string, Handler> = {
     }
   },
 
+  /** 폐기된 단위의 내용을 옮겨 적은 현행 단위를 찾아 재검토 요청을 붙인다 */
+  async retire_sweep(payload: { unit_id: string; version: number; proposal_id: string | null; since?: string; tries?: number }) {
+    if ((await sweepRetired(payload)) === 'later') {
+      const tries = (payload.tries ?? 0) + 1;
+      await enqueue(null, 'retire_sweep', { ...payload, tries }, Math.min(60, 2 ** tries) * 60_000);
+    }
+  },
+
   /** 반영된 개정과 어긋나는 다른 단위를 판정 상한 너머까지 찾아 재검토 요청을 붙인다 */
   async propagate(payload: { unit_id: string; version: number; proposal_id: string; judged?: string[]; since?: string; tries?: number }) {
     if ((await propagateRevision(payload)) === 'later') {
@@ -112,7 +120,7 @@ export async function runOneJob(kinds?: string[]): Promise<boolean> {
                      -- 가져오기는 단위마다 재판정(LLM 여러 번)을 남겨 수천 건이 쌓이는데, 그 뒤에 줄을 서면 몇 시간 동안
                      -- 개정과 어긋나는 옛 사본이 아무 표시 없이 검색된다.
                      ORDER BY CASE WHEN kind = 'embed' THEN 0 WHEN kind = 'supersede_at' THEN 1
-                                   WHEN kind = 'propagate' OR (kind = 'recheck' AND payload->>'after_withdraw' = 'true') THEN 2 ELSE 3 END, id
+                                   WHEN kind IN ('propagate', 'retire_sweep') OR (kind = 'recheck' AND payload->>'after_withdraw' = 'true') THEN 2 ELSE 3 END, id
                      FOR UPDATE SKIP LOCKED LIMIT 1)
         RETURNING id, kind, payload, attempts`,
       [kinds ?? null]

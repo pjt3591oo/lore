@@ -124,7 +124,9 @@ export function Usage() {
                         <Table.Cell>
                           <Muted size="1">
                             {t.cause === 'requested'
-                              ? t.review_requested?.relation === 'depends_on'
+                              ? t.review_requested?.copy
+                                ? '같은 내용의 단위가 폐기돼 재검토 요청'
+                                : t.review_requested?.relation === 'depends_on'
                                 ? '기대던 단위가 바뀌어 재검토 요청'
                                 : '다른 단위의 변경으로 재검토 요청'
                               : t.cause === 'expired'

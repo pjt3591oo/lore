@@ -271,3 +271,18 @@ test('유효 기간이 끝난 단위에 기대어 붙은 재검토 요청도 내
   assert.match(out, /문제 0/, out);
   assert.deepEqual((await sql(`SELECT review_requested FROM units WHERE id = $1`, [C]))[0].review_requested, rq);
 });
+
+test('폐기된 단위의 사본에 붙은 재검토 요청(copy)은 links가 없어도 다시 가져오면 그대로다', async () => {
+  const R = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FF1';
+  const C = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FF2';
+  const d = tmp('lore-copy-');
+  mkdirSync(join(d, 'hr'), { recursive: true });
+  const rq = { by_unit: R, proposal_id: null, reason: `같은 대상을 같은 내용으로 다루던 단위 '경조 휴가 규정'(${R})가 폐기됐다.`, at: '2026-12-20T00:00:00.000Z', relation: 'depends_on', copy: true };
+  writeFileSync(join(d, 'hr', 'r.md'), `---\nid: ${R}\ntype: rule\ntitle: 경조 휴가 규정\nsummary: 본인 결혼 시 경조 휴가 5일을 준다.\ndomain: hr\nowner: people-team\nstatus: deprecated\n---\n\n본인 결혼 시 경조 휴가 5일을 준다.\n`);
+  writeFileSync(join(d, 'hr', 'c.md'), `---\nid: ${C}\ntype: fact\ntitle: 신입 사원 휴가 안내\nsummary: 결혼하면 경조 휴가 5일을 쓴다.\ndomain: hr\nowner: people-team\nreview_requested:\n  by_unit: ${R}\n  proposal_id: null\n  reason: "${rq.reason}"\n  at: ${rq.at}\n  relation: depends_on\n  copy: true\n---\n\n결혼하면 경조 휴가 5일을 쓴다.\n`);
+  await resetDb();
+  setup();
+  const out = run('import', d);
+  assert.match(out, /문제 0/, out);
+  assert.deepEqual((await sql(`SELECT review_requested FROM units WHERE id = $1`, [C]))[0].review_requested, rq);
+});

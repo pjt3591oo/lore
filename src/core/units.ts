@@ -388,7 +388,7 @@ export async function getUnit(p: Principal, id: string, version?: number): Promi
 
 const UNIT_ID = /ku_[0-9A-Z]{26}/g;
 const HIDDEN_REQUEST_REASON = '읽을 수 없는 단위와 어긋난다고 판정됐다. 그 단위를 읽을 수 있는 사람(도메인 소유자나 관리자)에게 확인을 요청한다.';
-const HIDDEN_DEPENDENCY_REASON = '이 단위가 기대던, 읽을 수 없는 단위가 폐기되거나 대체됐다. 그 단위를 읽을 수 있는 사람(도메인 소유자나 관리자)에게 확인을 요청한다.';
+const HIDDEN_DEPENDENCY_REASON = '이 단위가 기대던, 읽을 수 없는 단위가 폐기·대체되거나 유효 기간이 끝났다. 그 단위를 읽을 수 있는 사람(도메인 소유자나 관리자)에게 확인을 요청한다.';
 
 /** 글에 적힌 단위 id 중 p가 읽을 수 없는 것(없는 단위 포함) */
 export async function unreadableIds(p: Principal, ids: string[], readable?: string[]): Promise<Set<string>> {

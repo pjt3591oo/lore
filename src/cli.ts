@@ -257,15 +257,15 @@ async function importDir(dir: string, defaultOwner?: string) {
   for (const r of requests) {
     const rq = { ...r.rq, at: r.rq.at instanceof Date ? r.rq.at.toISOString() : String(r.rq.at ?? new Date().toISOString()) };
     // 모순·중복 요청은 요청을 만든 단위가 현행일 때만 되살린다(폐기·대체됐으면 37차 규칙대로 의미가 없다).
-    // 의존 요청(depends_on)은 반대로 그 단위가 현행에서 빠져서 생긴 것이므로, 단위가 아직 그 단위에 기대면 되살린다.
+    // 의존 요청(depends_on)은 반대로 그 단위가 현행에서 빠지거나 유효 기간이 끝나 생긴 것이므로, 단위가 아직 그 단위에 기대면 되살린다.
     const res = await db().query(
       `UPDATE units u SET review_requested = $2 WHERE u.id = $1 AND u.status = 'active' AND u.review_requested IS NULL
           AND CASE WHEN $4 = 'depends_on'
-                THEN EXISTS (SELECT 1 FROM units b WHERE b.id = $3 AND b.status <> 'active')
+                THEN EXISTS (SELECT 1 FROM units b WHERE b.id = $3 AND (b.status <> 'active' OR b.valid_until < $5::date))
                      AND EXISTS (SELECT 1 FROM jsonb_array_elements(u.links) l WHERE l->>'target_id' = $3)
                 ELSE EXISTS (SELECT 1 FROM units b WHERE b.id = $3 AND b.status = 'active') END
         RETURNING u.id`,
-      [r.unitId, JSON.stringify(rq), String(r.rq.by_unit), String(r.rq.relation ?? '')]
+      [r.unitId, JSON.stringify(rq), String(r.rq.by_unit), String(r.rq.relation ?? ''), today]
     );
     if (res.rowCount) {
       restoredRequests++;

@@ -106,3 +106,57 @@ test('시간대의 하루가 시작하는 순간(서머타임 포함)', () => {
   assert.equal(new Date(zonedMidnight('2026-11-01', 'America/New_York')).toISOString(), '2026-11-01T04:00:00.000Z', '서머타임이 끝나는 날의 0시는 아직 서머타임이다');
   assert.equal(new Date(zonedMidnight('2026-12-22', 'UTC')).toISOString(), '2026-12-22T00:00:00.000Z');
 });
+
+test('유효 기간이 끝난 단위에 기대는 단위는 재검토 요청을 받고, 확인하거나 기간을 늘리면 풀린다', async () => {
+  const sql = async (q: string, params: unknown[] = []) => {
+    const c = new pg.Client({ connectionString: TEST_DB });
+    await c.connect();
+    try {
+      return (await c.query(q, params)).rows;
+    } finally {
+      await c.end();
+    }
+  };
+  const approve = async (body: Record<string, unknown>) => {
+    const p = await api(port, hr, '/proposals', { method: 'POST', body: { reason: '등록', sources: src, ...body } });
+    assert.equal(p.status, 200, JSON.stringify(p.json));
+    const d = await api(port, hr, `/proposals/${p.json.proposal_id}/decision`, { method: 'POST', body: { decision: 'approve', acknowledge_conflicts: true } });
+    assert.equal(d.status, 200, JSON.stringify(d.json));
+    return d.json.unit_id as string;
+  };
+  const y = new Date().getUTCFullYear();
+  const E = await approve({ action: 'create', unit: { type: 'rule', owner: 'people-team', domain: 'hr', title: '한파 재택근무 한시 규정', summary: '한파 기간에는 주 2일 재택근무를 허용한다.', body: '한파 기간에는 주 2일 재택근무를 허용한다.', valid_until: `${y + 1}-02-28` } });
+  const dep = (n: number) =>
+    approve({ action: 'create', unit: { type: 'procedure', owner: 'people-team', domain: 'hr', title: `한파 재택근무 신청 ${n}`, summary: `한파 재택은 ${n}번 양식으로 신청한다.`, body: `한파 재택은 ${n}번 양식으로 신청한다.`, links: [{ rel: 'depends_on', target_id: E }] } });
+  const D1 = await dep(1);
+  const D2 = await dep(2);
+  // 시간이 흘러 규정의 유효 기간이 끝났다(그 전에 만든 제안들이다)
+  await sql(`UPDATE units SET valid_until = $2::date - 2 WHERE id = $1`, [E, localDate()]);
+  await sql(`UPDATE proposals SET created_at = created_at - interval '10 days'`);
+  cli(env, 'jobs');
+  const rq = async (id: string) => (await sql(`SELECT review_requested FROM units WHERE id = $1`, [id]))[0].review_requested;
+  for (const d of [D1, D2]) {
+    const r = await rq(d);
+    assert.equal(r?.by_unit, E, JSON.stringify(r));
+    assert.equal(r.relation, 'depends_on');
+    assert.match(r.reason, /유효 기간이 .+에 끝났다/);
+  }
+  assert.equal((await api(port, hr, `/units/${D1}`)).json.unit.stale, true);
+  // 작업자가 다시 돌아도 겹쳐 붙이지 않는다
+  cli(env, 'jobs');
+  assert.equal((await sql(`SELECT count(*)::int n FROM audit_log WHERE action = 'review_requested' AND target = $1`, [D1]))[0].n, 1);
+
+  // D1 소유자가 "지금 내용이 맞다"를 누른다: 풀리고, 다시 붙지 않는다
+  const v1 = (await sql(`SELECT version FROM units WHERE id = $1`, [D1]))[0].version;
+  const ok = await api(port, hr, `/units/${D1}/edit`, { method: 'POST', body: { unit: {}, reason: '재검토: 지금 내용이 맞다', base_version: v1 } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  assert.equal(await rq(D1), null);
+  cli(env, 'jobs');
+  assert.equal(await rq(D1), null, '확인한 단위에는 다시 붙이지 않는다');
+
+  // 규정의 기간을 늘리면 D2의 요청은 거둔다
+  const ve = (await sql(`SELECT version FROM units WHERE id = $1`, [E]))[0].version;
+  await approve({ action: 'update', target_id: E, base_version: ve, unit: { valid_until: `${y + 1}-03-31` }, reason: '한파 연장' });
+  assert.equal(await rq(D2), null, '기간이 다시 유효해지면 거둔다');
+  assert.equal((await sql(`SELECT detail->>'why' AS why FROM audit_log WHERE action = 'review_request_withdrawn' AND target = $1`, [D2]))[0]?.why, 'extended');
+});

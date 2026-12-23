@@ -1292,8 +1292,53 @@ async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: str
   await audit(c, actor, 'review_requested', id, { ...rq });
 }
 
-/** 폐기됐던 단위가 다시 현행이 되면, 폐기 때문에 기대는 단위에 붙였던 요청을 거둔다 */
-async function withdrawDependencyRequests(c: Tx, id: string, actor: Actor, proposalId: string): Promise<void> {
+/**
+ * 유효 기간이 끝난 현행 단위에 기대는(depends_on·part_of·example_of) 현행 단위에 재검토 요청을 붙인다. 작업자가 주기적으로 부른다.
+ * 한시 규정이 끝나면 그 규정에 기대던 절차는 아무 표시 없이 현행으로 남았다(폐기·대체만 기대는 단위에 알렸다).
+ * 시행일에 대체하기로 예약된 단위는 대체할 때 알리므로 뺀다. 끝난 뒤에 만든 제안을 사람이 반영했으면
+ * (예: "지금 내용이 맞다") 확인한 것으로 보고 다시 붙이지 않는다.
+ */
+export async function flagExpiredDependencies(today = localDate()): Promise<number> {
+  return tx(async c => {
+    const rows = (
+      await c.query<{ id: string; title: string; valid_until: string; dep: string }>(
+        `SELECT e.id, e.title, e.valid_until::text AS valid_until, d.id AS dep
+           FROM units e JOIN units d ON d.status = 'active' AND d.id <> e.id AND d.review_requested IS NULL
+                AND EXISTS (SELECT 1 FROM jsonb_array_elements(d.links) l WHERE l->>'target_id' = e.id AND l->>'rel' = ANY($2))
+          WHERE e.status = 'active' AND e.valid_until < $1::date
+            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'supersede_at' AND j.status IN ('queued','running') AND j.payload->>'unit_id' = e.id)
+            AND NOT EXISTS (SELECT 1 FROM unit_versions v JOIN proposals p ON p.id = v.proposal_id
+                             WHERE v.unit_id = d.id AND p.status = 'approved' AND p.created_at >= ((e.valid_until + 1)::timestamp AT TIME ZONE $3))
+          ORDER BY d.id, e.valid_until, e.id
+          FOR UPDATE OF d SKIP LOCKED`,
+        [today, DEPENDENT_RELS, config.timeZone]
+      )
+    ).rows;
+    const actor: Actor = { kind: 'system', user: null } as Actor;
+    let n = 0;
+    const done = new Set<string>();
+    for (const r of rows) {
+      if (done.has(r.dep)) continue; // 요청은 단위마다 하나: 가장 먼저 끝난 단위로 붙인다
+      done.add(r.dep);
+      const rq: ReviewRequest = {
+        by_unit: r.id,
+        proposal_id: null,
+        reason: `기대는 단위 '${r.title}'(${r.id})의 유효 기간이 ${r.valid_until}에 끝났다. 이 단위의 내용과 링크가 아직 맞는지 확인한다.`,
+        at: new Date().toISOString(),
+        relation: 'depends_on'
+      };
+      const u = await c.query(`UPDATE units SET review_requested = $2 WHERE id = $1 AND status = 'active' AND review_requested IS NULL RETURNING id`, [r.dep, JSON.stringify(rq)]);
+      if (u.rowCount) {
+        n++;
+        await audit(c, actor, 'review_requested', r.dep, { ...rq, expired: true });
+      }
+    }
+    return n;
+  });
+}
+
+/** 폐기됐던 단위가 다시 현행이 되거나 끝난 유효 기간이 늘어나면, 그 때문에 기대는 단위에 붙였던 요청을 거둔다 */
+async function withdrawDependencyRequests(c: Tx, id: string, actor: Actor, proposalId: string, why: 'restored' | 'extended' = 'restored'): Promise<void> {
   const rows = (
     await c.query<{ id: string; version: number; rq: ReviewRequest }>(
       `WITH old AS (SELECT id, review_requested AS rq FROM units WHERE status = 'active' AND review_requested->>'by_unit' = $1 AND review_requested->>'relation' = 'depends_on' FOR UPDATE)
@@ -1302,7 +1347,7 @@ async function withdrawDependencyRequests(c: Tx, id: string, actor: Actor, propo
     )
   ).rows;
   for (const r of rows) {
-    await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: id, proposal_id: r.rq.proposal_id, why: 'restored' });
+    await audit(c, actor, 'review_request_withdrawn', r.id, { by_unit: id, proposal_id: r.rq.proposal_id, why });
     await recheckAfterWithdraw(c, r.id, r.version, proposalId, actor);
   }
 }
@@ -1406,6 +1451,9 @@ async function apply(c: Tx, pr: ProposalRow, patch: UnitPatch, author: Actor, re
       await flagDependents(c, unitId, reviewer, why, pr.id, base.superseded_by ?? undefined);
     } else if ((base.status ?? 'active') === 'active' && cur.status !== 'active') {
       await withdrawDependencyRequests(c, unitId, reviewer, pr.id);
+    } else if ((base.status ?? 'active') === 'active' && cur.valid_until && cur.valid_until < today && !(base.valid_until && base.valid_until < today)) {
+      // 끝난 유효 기간을 늘리거나 없앴다: 기간이 끝나 기대는 단위에 붙였던 요청은 더는 맞지 않는다
+      await withdrawDependencyRequests(c, unitId, reviewer, pr.id, 'extended');
     }
   }
   await flagRetiredLinks(c, unitId, reviewer, pr.id, reviewer.user !== AUTO_REVIEWER ? pr.created_at : undefined);

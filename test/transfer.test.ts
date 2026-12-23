@@ -256,3 +256,18 @@ test('사람이 쓴 파일(id 없음)은 같은 제목의 대체된 단위가 �
   assert.match(out2, /현행이 아니다/, out2);
   assert.deepEqual((await sql(`SELECT summary FROM units WHERE id = ANY($1) AND summary LIKE '%14일%'`, [[OLD, NEW]])), []);
 });
+
+test('유효 기간이 끝난 단위에 기대어 붙은 재검토 요청도 내보내고 다시 가져오면 그대로다', async () => {
+  const A = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FE1';
+  const C = 'ku_01ARZ3NDEKTSV4RRFFQ69G5FE2';
+  const d = tmp('lore-exp-');
+  mkdirSync(join(d, 'hr'), { recursive: true });
+  const rq = { by_unit: A, proposal_id: null, reason: `기대는 단위 '2020 재택 한시 규정'(${A})의 유효 기간이 2020-12-31에 끝났다.`, at: '2026-12-20T00:00:00.000Z', relation: 'depends_on' };
+  writeFileSync(join(d, 'hr', 'a.md'), `---\nid: ${A}\ntype: rule\ntitle: 2020 재택 한시 규정\nsummary: 2020년에는 주 3일 재택을 허용했다.\ndomain: hr\nowner: people-team\nvalid_from: 2020-03-01\nvalid_until: 2020-12-31\n---\n\n2020년에는 주 3일 재택을 허용했다.\n`);
+  writeFileSync(join(d, 'hr', 'c.md'), `---\nid: ${C}\ntype: procedure\ntitle: 2020 재택 신청 방법\nsummary: 재택은 근태 시스템에서 신청한다.\ndomain: hr\nowner: people-team\nlinks:\n  - rel: depends_on\n    target_id: ${A}\nreview_requested:\n  by_unit: ${A}\n  proposal_id: null\n  reason: "${rq.reason}"\n  at: ${rq.at}\n  relation: depends_on\n---\n\n재택은 근태 시스템에서 신청한다.\n`);
+  await resetDb();
+  setup();
+  const out = run('import', d);
+  assert.match(out, /문제 0/, out);
+  assert.deepEqual((await sql(`SELECT review_requested FROM units WHERE id = $1`, [C]))[0].review_requested, rq);
+});

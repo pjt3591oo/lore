@@ -27,7 +27,7 @@ async function sql(q: string, params: unknown[] = []) {
   }
 }
 
-/** 연차 상한(최대 N일)이 다르면 모순, 아니면 관련 */
+/** 연차 상한(최대 N일)이 다르면 모순, 육아휴직끼리는 같은 내용, 아니면 관련 */
 function fakeLlm(): Server {
   return createServer((req, res) => {
     let body = '';
@@ -38,6 +38,8 @@ function fakeLlm(): Server {
       const cap = (t: string) => /최대 (\d+)일/.exec(t)?.[1];
       const judgments = units.map(({ id, text }) => {
         const a = cap(candidate), b = cap(text);
+        // 육아휴직 이야기끼리는 같은 내용(옮겨 적은 사본)으로 본다
+        if (candidate.includes('육아휴직') && text.includes('육아휴직')) return { id, relation: 'duplicate', reason: '둘 다 육아휴직 1년을 다룬다.' };
         return a && b && a !== b ? { id, relation: 'contradicts', reason: `연차 상한이 ${a}일과 ${b}일로 다르다.` } : { id, relation: 'related', reason: '같은 값이거나 다른 내용이다.' };
       });
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -369,4 +371,41 @@ test('id 없는 파일을 다시 가져와 고친 단위는 개정처럼 옛 사
   const by = await sql(`SELECT id, review_requested->>'by_unit' AS by FROM units WHERE id = ANY($1)`, [copies]);
   assert.deepEqual(by.filter(r => r.by !== R).map(r => r.id), [], '옛 값(25일)을 적은 사본 모두에 고친 단위가 요청을 붙여야 한다 ' + JSON.stringify({ R, by, self: await requestOf(R) }));
   assert.equal(await requestOf(R), null, '새 값으로 고친 단위 자신은 재검토 대상이 아니다');
+});
+
+test('폐기된 단위의 내용을 links 없이 옮겨 적은 단위도 재검토 요청을 받고, 되살리면 거둔다', async () => {
+  const R = await make({ type: 'rule', title: '육아휴직 규정', summary: '자녀 1명당 육아휴직 1년을 준다.', body: '만 8세 이하 자녀 1명당 육아휴직 1년을 쓸 수 있다.' });
+  // 신입 안내에 규정 내용을 옮겨 적었다(links 없음)
+  const C = await make({ type: 'fact', title: '신입 사원 휴가 안내', summary: '자녀가 있으면 육아휴직 1년을 쓴다.', body: '만 8세 이하 자녀가 있으면 육아휴직을 자녀 1명당 1년 쓸 수 있다. 신청은 근태 시스템에서 한다.' });
+  // 규정에 links로 기대는 절차(폐기 때 바로 알린다)와 상관없는 단위
+  const L = await make({ type: 'procedure', title: '휴직 신청 절차', summary: '휴직은 근태 시스템에서 신청한다.', body: '휴직은 근태 시스템에서 증빙과 함께 신청한다.', links: [{ rel: 'depends_on', target_id: R }] });
+  const X = await make({ type: 'fact', title: '사내 동호회 안내', summary: '동호회는 분기마다 지원금을 받는다.', body: '동호회는 분기마다 지원금을 받는다.' });
+  await embedded();
+  await idle();
+  await sql(`UPDATE units SET review_requested = NULL WHERE id = ANY($1)`, [[R, C, L, X]]);
+
+  const dep = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'deprecate', target_id: R, reason: '휴직 제도를 개편하며 규정을 없앴다' } });
+  assert.equal(dep.status, 200, JSON.stringify(dep.json));
+  const ok = await decide(dep.json.proposal_id, { decision: 'approve' });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  const rq = await until(() => requestOf(C));
+  assert.equal(rq.by_unit, R);
+  assert.equal(rq.relation, 'depends_on');
+  assert.equal(rq.copy, true);
+  assert.match(rq.reason, /폐기됐다/);
+  assert.equal((await api(port, hr, `/units/${C}`)).json.unit.stale, true);
+  // links로 기대던 단위는 폐기 때 붙은 요청 그대로(사본 요청으로 덮지 않는다), 상관없는 단위는 그대로
+  const lr = await requestOf(L);
+  assert.equal(lr?.by_unit, R);
+  assert.equal(lr.copy, undefined);
+  assert.equal(await requestOf(X), null);
+  await until(async () => (await sql(`SELECT 1 FROM audit_log WHERE action = 'retire_swept' AND target = $1`, [R])).length > 0);
+  assert.equal(await requestOf(X), null, '같은 내용이 아닌 단위에는 붙이지 않는다');
+
+  // 폐기가 잘못이었다: 되살리면 사본 요청도 거둔다
+  const v = (await sql(`SELECT version FROM units WHERE id = $1`, [R]))[0].version;
+  const back = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: R, base_version: v, unit: { status: 'active' }, reason: '폐지 취소', sources: src } });
+  assert.equal(back.status, 200, JSON.stringify(back.json));
+  assert.equal((await decide(back.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
+  assert.equal(await requestOf(C), null);
 });

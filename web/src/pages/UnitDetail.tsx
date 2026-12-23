@@ -49,7 +49,19 @@ export function UnitDetail() {
             {u.review_requested && (
               <Notice color="amber">
                 {u.review_requested.hidden ? (
-                  <>{u.review_requested.relation === 'depends_on' ? '이 단위가 기대던, 읽을 수 없는 단위가 폐기·대체되거나 유효 기간이 끝나' : '읽을 수 없는 단위와 어긋난다고 판정돼'} 재검토를 기다린다.</>
+                  <>
+                    {u.review_requested.copy
+                      ? '같은 내용을 다루던, 읽을 수 없는 단위가 폐기돼'
+                      : u.review_requested.relation === 'depends_on'
+                        ? '이 단위가 기대던, 읽을 수 없는 단위가 폐기·대체되거나 유효 기간이 끝나'
+                        : '읽을 수 없는 단위와 어긋난다고 판정돼'}{' '}
+                    재검토를 기다린다.
+                  </>
+                ) : u.review_requested.copy ? (
+                  <>
+                    같은 대상을 같은 내용으로 다루던 단위가 폐기돼 재검토를 기다린다. 이 단위도 아직 맞는지 확인한다.{' '}
+                    <RLink to={`/units/${u.review_requested.by_unit}`}>폐기된 단위 보기</RLink>
+                  </>
                 ) : u.review_requested.relation === 'depends_on' ? (
                   <>
                     이 단위가 기대던 단위가 폐기·대체되거나 유효 기간이 끝나 재검토를 기다린다. <RLink to={`/units/${u.review_requested.by_unit}`}>그 단위 보기</RLink>

@@ -160,3 +160,36 @@ test('유효 기간이 끝난 단위에 기대는 단위는 재검토 요청을 
   assert.equal(await rq(D2), null, '기간이 다시 유효해지면 거둔다');
   assert.equal((await sql(`SELECT detail->>'why' AS why FROM audit_log WHERE action = 'review_request_withdrawn' AND target = $1`, [D2]))[0]?.why, 'extended');
 });
+
+test('단위를 바로 읽어도(lore_read) 오늘 시행 중인지(in_effect)가 실리고, 링크한 단위에도 실린다', async () => {
+  const sql = async (q: string, params: unknown[] = []) => {
+    const c = new pg.Client({ connectionString: TEST_DB });
+    await c.connect();
+    try {
+      return (await c.query(q, params)).rows;
+    } finally {
+      await c.end();
+    }
+  };
+  const approve = async (unit: Record<string, unknown>) => {
+    const p = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'create', reason: '등록', sources: src, unit: { owner: 'people-team', domain: 'hr', ...unit } } });
+    assert.equal(p.status, 200, JSON.stringify(p.json));
+    const d = await api(port, hr, `/proposals/${p.json.proposal_id}/decision`, { method: 'POST', body: { decision: 'approve', acknowledge_conflicts: true } });
+    assert.equal(d.status, 200, JSON.stringify(d.json));
+    return d.json.unit_id as string;
+  };
+  const y = new Date().getUTCFullYear();
+  const E = await approve({ type: 'rule', title: '연말 결산 야근 식대 특례', summary: '결산 기간에는 야근 식대 15000원을 준다.', body: '결산 기간에는 야근 식대 15000원을 준다.', valid_until: `${y + 1}-01-15` });
+  const P = await approve({ type: 'rule', title: '야근 식대 상시 규정', summary: '야근 식대는 10000원이다.', body: '야근 식대는 10000원이다.' });
+  const D = await approve({ type: 'procedure', title: '결산 야근 식대 청구', summary: '결산 식대는 경비 시스템으로 청구한다.', body: '결산 식대는 경비 시스템으로 청구한다.', links: [{ rel: 'depends_on', target_id: E }, { rel: 'related', target_id: P }] });
+  assert.equal((await api(port, hr, `/units/${E}`)).json.in_effect, true);
+  // 특례가 끝났다: 오늘 날짜를 모르는 에이전트도 읽은 결과만으로 지금 시행 중이 아님을 안다
+  await sql(`UPDATE units SET valid_until = $2::date - 1 WHERE id = $1`, [E, localDate()]);
+  const e = (await api(port, hr, `/units/${E}`)).json;
+  assert.equal(e.in_effect, false);
+  const d = (await api(port, hr, `/units/${D}`)).json;
+  assert.equal(d.in_effect, undefined, '유효 기간이 없는 단위에는 싣지 않는다');
+  assert.equal(d.linked.find((l: any) => l.id === E)?.in_effect, false);
+  assert.equal(d.linked.find((l: any) => l.id === E)?.valid_until, (await sql(`SELECT valid_until::text v FROM units WHERE id = $1`, [E]))[0].v);
+  assert.equal('in_effect' in d.linked.find((l: any) => l.id === P), false);
+});

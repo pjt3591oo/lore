@@ -4,7 +4,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { Badge, Box, Button, Card, Code, DataList, Flex, Grid, Heading, IconButton, Link, Separator, Table, Tabs, Text, TextArea, TextField, Tooltip } from '@radix-ui/themes';
 import { CopyIcon, ExternalLinkIcon, FileIcon } from '@radix-ui/react-icons';
 import { api } from '../api';
-import { ACTION_LABEL, Diff, EmptyRow, ErrorBox, Field, Loadable, Markdown, Muted, Notice, RLink, SectionTitle, StatusBadge, TypeBadge, actorText, fmtDate, useLoad } from '../ui';
+import { ACTION_LABEL, Diff, EmptyRow, ErrorBox, Field, Loadable, Markdown, Muted, Notice, RLink, STATUS_LABEL, SectionTitle, StatusBadge, TypeBadge, actorText, fmtDate, useLoad } from '../ui';
 
 const EXTRA_LABELS: Record<string, string> = {
   aliases: '동의어', preconditions: '전제 조건', steps: '단계', exceptions: '예외', decided_at: '결정일', decided_by: '결정자',
@@ -174,6 +174,18 @@ export function UnitDetail() {
                                   {l.rel}
                                 </Badge>
                                 <RLink to={`/units/${l.id}`}>{l.title}</RLink>
+                                {/* 기대는 단위가 폐기됐거나 기간이 끝났으면 링크 목록에서도 바로 보이게 한다 */}
+                                {l.status !== 'active' ? (
+                                  <Badge color="gray" variant="soft">
+                                    {STATUS_LABEL[l.status] ?? l.status}
+                                  </Badge>
+                                ) : (
+                                  l.in_effect === false && (
+                                    <Badge color="gray" variant="soft" title={`유효 기간 ${l.valid_from ?? ''} ~ ${l.valid_until ?? ''}`}>
+                                      {l.valid_until && l.valid_until < new Date().toLocaleDateString('en-CA') ? '기간 끝남' : '시행 전'}
+                                    </Badge>
+                                  )
+                                )}
                                 <Text size="2" color="gray">
                                   {l.summary}
                                 </Text>

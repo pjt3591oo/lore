@@ -132,7 +132,7 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
     'lore_read',
     {
       title: '단위 본문 읽기',
-      description: `단위의 전체 필드와 인용용 cite를 돌려준다. ids는 최대 ${READ_MAX_IDS}개, 응답 본문 합계는 2만 자까지이고 넘는 단위는 본문 없이 truncated: true로 온다. 대체된 단위는 superseded_by와, 대체가 여러 번 이어졌으면 지금 현행인 latest를 함께 준다. 앞날부터 시행되는 개정이 승인돼 있으면 replaced_on(시행일과 그 단위)을 준다. 그날부터 묻는 질문에는 그 단위로 답한다.`,
+      description: `단위의 전체 필드와 인용용 cite를 돌려준다. 유효 기간이 있는 단위와 linked에는 오늘 시행 중인지(in_effect)를 싣는다. ids는 최대 ${READ_MAX_IDS}개, 응답 본문 합계는 2만 자까지이고 넘는 단위는 본문 없이 truncated: true로 온다. 대체된 단위는 superseded_by와, 대체가 여러 번 이어졌으면 지금 현행인 latest를 함께 준다. 앞날부터 시행되는 개정이 승인돼 있으면 replaced_on(시행일과 그 단위)을 준다. 그날부터 묻는 질문에는 그 단위로 답한다.`,
       inputSchema: z.object({
         ids: z.array(z.string().max(100)).min(1).max(50).describe('단위 id 목록'),
         include_links: z.boolean().optional().describe('links 대상의 제목과 요약도 함께'),

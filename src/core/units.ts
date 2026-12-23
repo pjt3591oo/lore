@@ -356,7 +356,9 @@ export async function search(p: Principal, opts: SearchOptions): Promise<SearchR
 export interface ReadItem {
   unit: Unit | (Omit<Unit, 'body'> & { body?: undefined; truncated: true });
   cite: string;
-  linked?: { rel: string; id: string; title: string; summary: string; status: string }[];
+  /** 유효 기간이 있으면 오늘 시행 중인지(검색 결과와 같다). 오늘 날짜를 모르는 에이전트도 끝난 규정을 현행으로 안내하지 않게 한다. */
+  in_effect?: boolean;
+  linked?: { rel: string; id: string; title: string; summary: string; status: string; valid_from?: string; valid_until?: string; in_effect?: boolean }[];
   /** 대체가 이어진 단위에서 마지막 대체 단위 */
   latest?: { id: string; title: string; status: string };
   /** 앞날부터 시행되는 개정이 승인돼 시행일에 이 단위를 대체할 예정이면 그 단위(읽을 수 있을 때만) */
@@ -443,6 +445,11 @@ export async function read(p: Principal, opts: { ids: string[]; include_links?: 
       continue;
     }
     const item: ReadItem = { unit: u, cite: cite(u) };
+    // 지난 버전을 읽을 때는 그 버전이 지금 시행 중인지가 뜻이 없어 싣지 않는다
+    if (!opts.version) {
+      const v = validity(u);
+      if (v.in_effect !== undefined) item.in_effect = v.in_effect;
+    }
     // 대체가 여러 번 이어졌으면 지금 현행인 마지막 단위를 함께 준다(B → C → D에서 B를 읽으면 D)
     if (u.status === 'superseded' && u.superseded_by) {
       let next: Unit | undefined = await getUnit(p, u.superseded_by);
@@ -475,7 +482,7 @@ export async function read(p: Principal, opts: { ids: string[]; include_links?: 
       item.linked = [];
       for (const l of u.links) {
         const t = await getUnit(p, l.target_id);
-        if (t) item.linked.push({ rel: l.rel, id: t.id, title: t.title, summary: t.summary, status: t.status });
+        if (t) item.linked.push({ rel: l.rel, id: t.id, title: t.title, summary: t.summary, status: t.status, ...validity(t) });
       }
     }
     out.units.push(item);

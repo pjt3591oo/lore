@@ -476,7 +476,7 @@ test('유효 기간이 끝난 특례는 상시 규정을 고칠 때 모순 후�
   // 소유자가 뷰 페이지에서 상시 규정을 고친다: 끝난 특례와 다르다고 검토 큐에 붙잡지 않는다
   const edit = await api(port, hr, `/units/${S}/edit`, { method: 'POST', body: { unit: { summary: '야근 식대 10000원을 준다. 영수증을 붙인다.', body: '21시 넘어 일하면 야근 식대 10000원을 준다. 영수증을 붙인다.' }, reason: '증빙 추가', base_version: await ver() } });
   assert.equal(edit.status, 200, JSON.stringify(edit.json));
-  assert.ok(!(edit.json.held_by ?? []).some((h: string) => h.includes(T)), JSON.stringify(edit.json.held_by));
+  assert.equal(edit.json.status, 'approved', JSON.stringify(edit.json.held_by));
   assert.ok(!edit.json.checks.conflicts.includes(T));
 
   // 검토를 거치는 수정도 끝난 특례 때문에 확인(acknowledge_conflicts)을 요구하지 않고, 특례에 요청을 붙이지 않는다
@@ -495,4 +495,22 @@ test('유효 기간이 끝난 특례는 상시 규정을 고칠 때 모순 후�
   const held = await api(port, hr, `/units/${S}/edit`, { method: 'POST', body: { unit: { summary: '야근 식대 10000원을 준다. 영수증 원본을 붙인다.', body: '21시 넘어 일하면 야근 식대 10000원을 준다. 영수증 원본을 붙인다.' }, reason: '증빙 보강', base_version: await ver() } });
   assert.equal(held.json.status, 'pending', JSON.stringify(held.json));
   assert.ok(held.json.checks.conflicts.includes(T2));
+});
+
+test('비슷한 단위가 판정 상한보다 많아도, 판정하지 못한 유사도 후보만으로 소유자 수정을 붙잡지 않는다', async () => {
+  const topics = ['회의실 예약', '주차 등록', '사원증 재발급', '택배 수령', '복합기 사용', '사내 카페 운영', '휴게실 이용', '자전거 보관', '분실물 처리', '방문객 안내'];
+  const ids: string[] = [];
+  for (const [i, t] of topics.entries()) ids.push(await make({ type: 'fact', title: `${t} 방법`, summary: `${t}은 ${i + 2}층 안내 데스크에서 한다.`, body: `${t}은 ${i + 2}층 안내 데스크에서 한다. 평일 9시부터 18시까지다.` }));
+  await embedded();
+  await idle();
+  await sql(`UPDATE units SET review_requested = NULL WHERE id = ANY($1)`, [ids]);
+  const v = (await sql(`SELECT version FROM units WHERE id = $1`, [ids[0]]))[0].version;
+  const edit = await api(port, hr, `/units/${ids[0]}/edit`, {
+    method: 'POST',
+    body: { unit: { summary: '회의실 예약은 2층 안내 데스크나 사내 포털에서 한다.', body: '회의실 예약은 2층 안내 데스크나 사내 포털에서 한다. 평일 9시부터 18시까지다.' }, reason: '포털 예약 추가', base_version: v }
+  });
+  assert.equal(edit.status, 200, JSON.stringify(edit.json));
+  const judged = new Set((edit.json.checks.judgments ?? []).map((j: any) => j.id));
+  assert.ok(edit.json.checks.conflicts.some((x: string) => !judged.has(x)), '판정 상한 너머의 유사도 후보가 있어야 재현된다');
+  assert.equal(edit.json.status, 'approved', JSON.stringify(edit.json.held_by));
 });

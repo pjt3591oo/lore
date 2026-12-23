@@ -134,9 +134,14 @@ export function restApi(): Hono<Env> {
     const out: string[] = [];
     if (ch.security_review_required) out.push('스크립트가 바뀌어 보안 검토가 필요하다.');
     if (ch.sensitive.length) out.push(`민감정보로 보이는 값이 있다: ${ch.sensitive.map(x => x.pattern).join(', ')}`);
-    // 모순·중복 후보는 LLM이 판정했을 때만 붙잡는다. 판정 없이 유사도만으로 고른 후보는 오탐이 많아 직접 수정을 막기엔 거칠다.
-    if (ch.judged_by && ch.conflicts.length) out.push(`모순될 수 있는 단위가 있다: ${ch.conflicts.join(', ')}`);
-    if (ch.judged_by && ch.duplicates.length) out.push(`같은 내용으로 보이는 단위가 있다: ${ch.duplicates.join(', ')}`);
+    // 모순·중복 후보는 LLM이 그렇게 판정한 것만 붙잡는다. 판정 없이 유사도만으로 고른 후보는 오탐이 많아 직접 수정을 막기엔 거칠다.
+    // 판정이 켜져 있어도 승인 때 판정은 가까운 후보 몇 개(JUDGE_MAX_UNITS)만 보므로, 비슷한 단위가 많으면 나머지는 판정 없이 후보로 남는다.
+    // 그 단위들은 반영한 뒤 전파 작업이 판정해 어긋나면 재검토 요청을 붙인다.
+    const judgedAs = (rel: string) => new Set((ch.judgments ?? []).filter(j => j.relation === rel).map(j => j.id));
+    const conflicts = ch.judged_by ? ch.conflicts.filter(x => judgedAs('contradicts').has(x)) : [];
+    const duplicates = ch.judged_by ? ch.duplicates.filter(x => judgedAs('duplicate').has(x)) : [];
+    if (conflicts.length) out.push(`모순될 수 있는 단위가 있다: ${conflicts.join(', ')}`);
+    if (duplicates.length) out.push(`같은 내용으로 보이는 단위가 있다: ${duplicates.join(', ')}`);
     out.push(...ch.warnings);
     return out;
   }

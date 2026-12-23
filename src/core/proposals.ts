@@ -1,4 +1,5 @@
 // 쓰기 흐름: 제안 → 자동 검사 → 검토(승인, 수정 후 승인, 반려) → 반영. 모든 단계를 감사 로그에 남긴다.
+import { createHash } from 'node:crypto';
 import { ulid } from 'ulid';
 import { parse as parseYaml } from 'yaml';
 import { SkillCatalog, memorySkillFiles } from '@modelcontextprotocol/server/ext/skills';
@@ -889,6 +890,8 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     const recheck = system && !!d.recheck && pr.action === 'create';
     /** 반영한 뒤 판정 상한(JUDGE_MAX_UNITS) 너머의 단위까지 볼 전파 작업. 이미 판정한 단위 id */
     let propagate: string[] | undefined;
+    /** 내용(제목·요약·본문·기간·유형별 필드)이 바뀌는 반영인가 */
+    let contentChanged = false;
     if ((pr.action === 'create' || pr.action === 'update') && candidate && (candidate.status ?? 'active') === 'active') {
       // 제안 때 받은 판정은 내용이 그대로일 때만 다시 쓴다(수정 후 승인이면 다시 판정한다)
       const known = d.decision === 'approve' ? pr.checks.judgments ?? [] : [];
@@ -912,6 +915,7 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
       // 내용이 그대로인 수정(재검토 확인 등)은 다른 단위에 요청을 붙이지 않는다. 요청이 서로 오가며 번지는 것을 막는다.
       const CONTENT = ['title', 'summary', 'body', 'valid_from', 'valid_until', ...EXTRA_FIELDS[candidate.type]] as const;
       const changed = pr.action === 'create' || CONTENT.some(k => stableJson((candidate as any)[k] ?? null) !== stableJson((current as any)?.[k] ?? null));
+      contentChanged = changed;
       // 유효 기간이 이미 끝난 내용은 지금 어느 단위와도 어긋나지 않는다(끝난 한시 규정을 고쳐도 다른 단위에 요청을 붙이지 않는다)
       if (changed && !expired(candidate)) contradicting = (sim.judgments ?? []).filter(j => j.relation === 'contradicts' && stillActive.includes(j.id));
       // 승인 때 판정은 가까운 단위 몇 개(JUDGE_MAX_UNITS)만 본다. 같은 값을 옮겨 적은 단위가 더 많으면 나머지는 반영한 뒤 전파 작업이 본다.
@@ -927,6 +931,23 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     }
 
     const { unitId, version } = await apply(c, pr, patch, pr.proposed_by, actor, d.unit_id);
+    // 사람이 내용을 그대로 둔 채 반영해(예: "지금 내용이 맞다") 재검토 요청을 풀었다. 요청은 단위마다 한 칸이라, 그 요청이 붙어 있던
+    // 동안 생긴 다른 모순은 남지 못했다(승인이 앞 요청을 덮어썼거나 전파가 붙이지 못했다). 다시 판정해 다른 단위와 어긋나면 알린다.
+    // 방금 확인한 단위는 다시 근거로 쓰지 않는다(확인을 곧바로 되돌리게 된다). 내용을 고친 반영은 승인 판정과 전파가 다른 단위에 알린다.
+    // 확인은 기록해 둔다: 두 단위의 내용이 그대로인 동안 다시 판정해도 그 단위로는 요청을 붙이지 않는다(태그·출처만 바뀐 것은 그대로로 본다).
+    // 그러지 않으면 어긋나는 단위가 둘일 때 확인할 때마다 다른 쪽이 다시 붙어 끝없이 오간다.
+    const clearedBy = current?.review_requested?.by_unit;
+    if (pr.action === 'update' && !contentChanged && clearedBy && actor.user !== AUTO_REVIEWER && candidate && (candidate.status ?? 'active') === 'active') {
+      const by = await getUnit({ ...p, auth: 'system' }, clearedBy);
+      await audit(c, actor, 'review_acknowledged', unitId, {
+        by_unit: clearedBy,
+        by_content: by ? contentHash(by) : null,
+        relation: current!.review_requested!.relation ?? 'contradicts',
+        content: contentHash(current!),
+        proposal_id: pr.id
+      });
+      if (judgeEnabled()) await enqueue(c, 'recheck', { unit_id: unitId, version, proposal_id: pr.id, since: new Date().toISOString(), after_withdraw: true });
+    }
     // 가져온 단위는 같이 가져온 단위를 보지 못하고 반영됐다. 임베딩이 다 만들어지면 다시 판정해 어긋나면 이 단위에 재검토 요청을 붙인다.
     if (recheck && candidate && (candidate.status ?? 'active') === 'active' && judgeEnabled()) {
       await enqueue(c, 'recheck', { unit_id: unitId, version, proposal_id: pr.id, since: new Date().toISOString() });
@@ -1131,8 +1152,21 @@ export async function recheckUnit(job: { unit_id: string; version: number; propo
         ])
       ).rows
     : [];
+  // 소유자가 "지금 내용이 맞다"로 확인한 단위는, 두 단위의 내용이 그대로인 동안 다시 근거로 쓰지 않는다
+  const acked = new Set<string>();
+  const ackRows = (
+    await db().query<{ id: string; by_content: string | null }>(
+      `SELECT DISTINCT detail->>'by_unit' AS id, detail->>'by_content' AS by_content FROM audit_log
+        WHERE target = $1 AND action = 'review_acknowledged' AND detail->>'content' = $2`,
+      [u.id, contentHash(u)]
+    )
+  ).rows;
+  for (const r of ackRows) {
+    const b = await getUnit({ user: AUTO_REVIEWER, groups: [], scopes: ['read'], auth: 'system' }, r.id);
+    if (b && r.by_content && contentHash(b) === r.by_content) acked.add(r.id);
+  }
   const flag = found
-    .filter(j => others.some(o => o.id === j.id && o.by !== u.id))
+    .filter(j => others.some(o => o.id === j.id && o.by !== u.id) && !acked.has(j.id))
     .sort((a, b) => (a.relation === b.relation ? 0 : a.relation === 'contradicts' ? -1 : 1));
   const actor: Actor = { kind: 'system', user: null } as Actor;
   return tx(async (c): Promise<'done'> => {
@@ -1317,6 +1351,12 @@ async function flagRetiredLinks(c: Tx, id: string, actor: Actor, proposalId: str
   };
   await c.query('UPDATE units SET review_requested = $2 WHERE id = $1', [id, JSON.stringify(rq)]);
   await audit(c, actor, 'review_requested', id, { ...rq });
+}
+
+/** 판정에 쓰는 내용(제목·요약·본문·기간·유형별 필드)의 지문. getUnit이 돌려준 단위(유형별 필드가 펼쳐진 모양)에 쓴다. */
+function contentHash(u: Record<string, any>): string {
+  const keys = ['title', 'summary', 'body', 'valid_from', 'valid_until', ...(EXTRA_FIELDS[u.type as keyof typeof EXTRA_FIELDS] ?? [])];
+  return createHash('sha256').update(stableJson(Object.fromEntries(keys.map(k => [k, u[k] ?? null])))).digest('hex').slice(0, 16);
 }
 
 /** 유효 기간이 끝났다(오늘은 valid_until 다음 날 이후다) */

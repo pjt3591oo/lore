@@ -27,7 +27,7 @@ async function sql(q: string, params: unknown[] = []) {
   }
 }
 
-/** 연차 상한(최대 N일)·재택 일수(재택 주 N일)·야근 식대(N원)가 다르면 모순, 육아휴직끼리는 같은 내용, 아니면 관련 */
+/** 연차 상한(최대 N일)·재택 일수(재택 주 N일)·야근 식대(N원)·출장 일비(N원)가 다르면 모순, 육아휴직끼리는 같은 내용, 아니면 관련 */
 function fakeLlm(): Server {
   return createServer((req, res) => {
     let body = '';
@@ -45,6 +45,9 @@ function fakeLlm(): Server {
         const meal = (t: string) => /야근 식대 (\d+)원/.exec(t)?.[1];
         const m1 = meal(candidate), m2 = meal(text);
         if (m1 && m2 && m1 !== m2) return { id, relation: 'contradicts', reason: `야근 식대가 ${m1}원과 ${m2}원으로 다르다.` };
+        const trip = (t: string) => /출장 일비 (\d+)원/.exec(t)?.[1];
+        const t1 = trip(candidate), t2 = trip(text);
+        if (t1 && t2 && t1 !== t2) return { id, relation: 'contradicts', reason: `출장 일비가 ${t1}원과 ${t2}원으로 다르다.` };
         // 육아휴직 이야기끼리는 같은 내용(옮겨 적은 사본)으로 본다
         if (candidate.includes('육아휴직') && text.includes('육아휴직')) return { id, relation: 'duplicate', reason: '둘 다 육아휴직 1년을 다룬다.' };
         return a && b && a !== b ? { id, relation: 'contradicts', reason: `연차 상한이 ${a}일과 ${b}일로 다르다.` } : { id, relation: 'related', reason: '같은 값이거나 다른 내용이다.' };
@@ -513,4 +516,48 @@ test('비슷한 단위가 판정 상한보다 많아도, 판정하지 못한 유
   const judged = new Set((edit.json.checks.judgments ?? []).map((j: any) => j.id));
   assert.ok(edit.json.checks.conflicts.some((x: string) => !judged.has(x)), '판정 상한 너머의 유사도 후보가 있어야 재현된다');
   assert.equal(edit.json.status, 'approved', JSON.stringify(edit.json.held_by));
+});
+
+test('소유자가 "지금 내용이 맞다"로 요청을 풀면, 한 칸이라 가려졌던 다른 모순을 다시 찾아 알린다', async () => {
+  const X = await make({ type: 'rule', title: '국내 출장 일비 규정', summary: '국내 출장 일비 30000원을 준다.', body: '국내 출장 하루에 출장 일비 30000원을 준다.' });
+  await embedded();
+  await idle();
+  // B가 X와 어긋나 X에 요청을 붙인다. 이어서 A도 X와 어긋나고, 승인은 요청을 덮어써 B의 요청은 사라진다.
+  const B = await make({ type: 'fact', title: '출장비 자주 묻는 질문', summary: '출장 일비 50000원이다.', body: 'Q. 출장 일비는? A. 하루 출장 일비 50000원이다.' });
+  await embedded();
+  await idle();
+  assert.equal((await until(() => requestOf(X))).by_unit, B);
+  const A = await make({ type: 'fact', title: '출장 정산 안내', summary: '출장 일비 40000원 기준으로 정산한다.', body: '출장 정산은 하루 출장 일비 40000원 기준이다.' });
+  await embedded();
+  await idle();
+  assert.equal((await requestOf(X))?.by_unit, A, '승인이 B의 요청을 덮어썼다');
+
+  // X 소유자가 A와 견줘 보고 "지금 내용이 맞다"로 확인한다(검사에 걸리면 큐에서 승인한다)
+  const v = (await sql(`SELECT version FROM units WHERE id = $1`, [X]))[0].version;
+  const since = (await sql(`SELECT now()::text AS t`))[0].t;
+  const ok = await api(port, hr, `/units/${X}/edit`, { method: 'POST', body: { unit: {}, reason: '재검토: 지금 내용이 맞다', base_version: v } });
+  assert.equal(ok.status, 200, JSON.stringify(ok.json));
+  if (ok.json.status === 'pending') assert.equal((await decide(ok.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
+  // 확인한 A로는 다시 붙이지 않고, 가려졌던 B와의 모순은 다시 알린다
+  const rq = await until(async () => {
+    const r = await requestOf(X);
+    return r && Date.parse(r.at) >= Date.parse(since) ? r : undefined;
+  });
+  assert.equal(rq.by_unit, B);
+  assert.equal(rq.recheck, true);
+
+  // B도 확인한다: 앞서 확인한 A로 다시 붙지 않는다(두 단위 사이를 끝없이 오가지 않는다)
+  const v2 = (await sql(`SELECT version FROM units WHERE id = $1`, [X]))[0].version;
+  const since2 = (await sql(`SELECT now()::text AS t`))[0].t;
+  const ok2 = await api(port, hr, `/units/${X}/edit`, { method: 'POST', body: { unit: {}, reason: '재검토: 지금 내용이 맞다', base_version: v2 } });
+  assert.equal(ok2.status, 200, JSON.stringify(ok2.json));
+  if (ok2.json.status === 'pending') assert.equal((await decide(ok2.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
+  await until(async () => (await sql(`SELECT 1 FROM audit_log WHERE action = 'rechecked' AND target = $1 AND at >= $2`, [X, since2])).length > 0);
+  assert.equal(await requestOf(X), null, '확인한 두 단위 모두 그대로면 다시 붙이지 않는다');
+
+  // A가 바뀌면(새 내용) 확인은 더는 맞지 않는다: A의 개정이 X에 다시 알린다
+  const va = (await sql(`SELECT version FROM units WHERE id = $1`, [A]))[0].version;
+  const up = await api(port, hr, '/proposals', { method: 'POST', body: { action: 'update', target_id: A, base_version: va, unit: { summary: '출장 일비 45000원 기준으로 정산한다.', body: '출장 정산은 하루 출장 일비 45000원 기준이다.' }, reason: '정산 기준 변경', sources: src } });
+  assert.equal((await decide(up.json.proposal_id, { decision: 'approve', acknowledge_conflicts: true })).status, 200);
+  assert.equal((await until(() => requestOf(X))).by_unit, A);
 });

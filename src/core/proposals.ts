@@ -261,6 +261,10 @@ async function validateCandidate(
     errors.push('superseded_by는 status가 superseded일 때만 쓴다');
   }
 
+  // 이번 제안에서 새로 건 링크. 기간이 끝난 단위에 대한 경고는 새 링크에만 낸다: 이미 걸려 있던 링크는 기간이 끝날 때
+  // 재검토 요청(58차)으로 알렸고, 경고는 소유자 수정을 붙잡으므로 "지금 내용이 맞다" 확인까지 막게 된다.
+  const before = new Set((current?.links ?? []).map(l => `${l.rel}|${l.target_id}`));
+  const today = localDate();
   for (const l of candidate.links ?? []) {
     if (l.target_id === current?.id) {
       errors.push('links 대상이 자기 자신이다');
@@ -269,6 +273,9 @@ async function validateCandidate(
     const t = await getUnit(p, l.target_id);
     if (!t) errors.push(`links 대상이 없다: ${l.target_id}`);
     else if (t.status !== 'active') warnings.push(`links 대상이 현행이 아니다: ${t.id} (${t.status})`);
+    else if (DEPENDENT_RELS.includes(l.rel) && t.valid_until && t.valid_until < today && !before.has(`${l.rel}|${l.target_id}`)) {
+      warnings.push(`links로 기대는 단위의 유효 기간이 ${t.valid_until}에 끝났다: ${t.id}. 지금 시행 중인 단위에 기대는지 확인한다`);
+    }
   }
   return { errors: [...new Set(errors)], warnings };
 }

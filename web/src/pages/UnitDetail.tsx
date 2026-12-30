@@ -4,6 +4,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { Badge, Box, Button, Card, Code, DataList, Flex, Grid, Heading, IconButton, Link, Separator, Table, Tabs, Text, TextArea, TextField, Tooltip } from '@radix-ui/themes';
 import { CopyIcon, ExternalLinkIcon, FileIcon } from '@radix-ui/react-icons';
 import { api } from '../api';
+import { UnitIssues } from './Issues';
 import { ACTION_LABEL, Diff, EmptyRow, ErrorBox, Field, Loadable, Markdown, Muted, Notice, RLink, STATUS_LABEL, SectionTitle, StatusBadge, TypeBadge, actorText, fmtDate, useLoad } from '../ui';
 
 const EXTRA_LABELS: Record<string, string> = {
@@ -194,6 +195,7 @@ export function UnitDetail() {
                           </Flex>
                         </>
                       )}
+                      <UnitIssues unit={u} />
                     </Box>
 
                     <Flex direction="column" gap="4">

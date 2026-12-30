@@ -158,6 +158,12 @@ async function hideUnits(p: Principal, issues: Issue[]): Promise<Issue[]> {
   return issues.map(i => ({ ...i, unit_ids: i.unit_ids.filter(u => ok.has(u)) }));
 }
 
+/** 제안 화면에 보일 이슈의 키와 제목. 읽을 수 없으면 null */
+export async function issueBrief(p: Principal, id: string): Promise<{ key: string; title: string } | null> {
+  const r = (await db().query(`${SELECT_ISSUE} WHERE i.id = $1 AND p.domain = ANY($2)`, [id, await readableDomains(p)])).rows[0];
+  return r ? { key: r.key, title: r.title } : null;
+}
+
 export interface IssueFilter { project?: string; status?: string[]; assignee?: string; cycle?: string; unit?: string; parent_id?: string; q?: string; limit?: number }
 
 export async function listIssues(p: Principal, f: IssueFilter): Promise<{ issues: Issue[]; total: number }> {

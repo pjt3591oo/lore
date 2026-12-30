@@ -175,6 +175,7 @@ export function restApi(): Hono<Env> {
       after,
       related,
       outdated: isOutdated(pr),
+      issue: pr.issue_id ? await work.issueBrief(p, pr.issue_id) : null,
       can_review: pr.status === 'pending' && canReview(p, domains, pr),
       can_withdraw: pr.status === 'pending' && pr.proposed_by?.user === p.user && p.scopes.includes('propose')
     });

@@ -1,6 +1,6 @@
 // 검토 큐: 자동 검사 결과, 변경 전후 비교, 승인·수정 후 승인·반려. 새 지식 제안도 여기서 한다.
 import { useState, type ReactNode } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link as RouterLink, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Badge, Box, Button, Card, Checkbox, Code, Dialog, Flex, Grid, Heading, Link, ScrollArea, SegmentedControl, Select, Table, Text, TextArea, TextField } from '@radix-ui/themes';
 import { CheckIcon, Cross2Icon, Pencil1Icon, PlusIcon } from '@radix-ui/react-icons';
 import { api } from '../api';
@@ -72,7 +72,7 @@ export function ReviewQueue({ canPropose = true }: { canPropose?: boolean }) {
               {rows.map(r => (
                 <Table.Row key={r.id} align="center">
                   <Table.RowHeaderCell>
-                    <RLink to={`/review/${r.id}`}>{ACTION_LABEL[r.action]}</RLink>
+                    <Link asChild><RouterLink data-row to={`/review/${r.id}`}>{ACTION_LABEL[r.action]}</RouterLink></Link>
                   </Table.RowHeaderCell>
                   <Table.Cell>
                     <Text weight="medium">{r.target_title ?? r.unit?.title ?? ''}</Text>
@@ -246,6 +246,7 @@ export function ReviewDetail() {
                   {p.base_version && ` (v${p.base_version} 기준)`}
                 </>
               )}
+              {r.issue && <> · 이슈 <RLink to={`/issues/${r.issue.key}`}>{r.issue.key} {r.issue.title}</RLink></>}
             </Text>
 
             <Grid columns={{ initial: '1', md: '1fr 340px' }} gap="6" mt="5">
@@ -389,13 +390,13 @@ export function ReviewDetail() {
                           </Flex>
                         </Text>
                       )}
-                      <Button disabled={r.outdated || (needAck && !ack)} onClick={() => decide('approve')}>
+                      <Button data-key="approve" disabled={r.outdated || (needAck && !ack)} onClick={() => decide('approve')}>
                         <CheckIcon /> 승인{supersede.length > 0 && ` (${supersede.length}건 대체)`}
                       </Button>
                       <Button variant="soft" onClick={() => setEditing(e => !e)}>
                         <Pencil1Icon /> {editing ? '수정 닫기' : '수정 후 승인…'}
                       </Button>
-                      <Button variant="soft" color="red" onClick={() => decide('reject')}>
+                      <Button data-key="reject" variant="soft" color="red" onClick={() => decide('reject')}>
                         <Cross2Icon /> 반려
                       </Button>
                     </Flex>

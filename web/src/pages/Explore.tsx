@@ -1,5 +1,5 @@
 // 탐색: 검색, 유형·도메인·상태 필터, 에이전트가 받는 검색 결과 그대로 보기
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Badge, Box, Button, Card, Checkbox, Flex, Heading, IconButton, Select, Switch, Text, TextField } from '@radix-ui/themes';
 import { ArrowLeftIcon, Cross2Icon, MagnifyingGlassIcon } from '@radix-ui/react-icons';
@@ -14,6 +14,8 @@ export function Explore() {
   const inactive = sp.get('inactive') === '1';
   const [raw, setRaw] = useState(false);
   const [draft, setDraft] = useState(query);
+  // 통합 검색이나 메뉴가 주소로 검색어를 바꾸면 입력 칸도 맞춘다
+  useEffect(() => setDraft(query), [query]);
 
   const set = (k: string, v: string) => {
     const n = new URLSearchParams(sp);

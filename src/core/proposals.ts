@@ -10,6 +10,7 @@ import { isAdmin, loadDomains, ownsDomain, readableDomains, type DomainRow } fro
 import { embed, embeddingsEnabled, toVectorLiteral, unitEmbeddingText } from './embed.js';
 import { buildSearchText, getUnit, unreadableIds, _internal } from './units.js';
 import { stableJson, cleanInput, localDate, zonedMidnight } from './util.js';
+import { issueForProposal, moveIssueForProposal } from './work.js';
 import { JUDGE_MAX_UNITS, judgeEnabled, judgeRelations, type Judgment } from './judge.js';
 import { proposeInputSchema, unitInputSchema, type ProposeInput, type UnitInput, type UnitPatch } from './schema.js';
 import { EXTRA_FIELDS, LoreError, type Actor, type Principal, type ReviewRequest, type Source, type Unit, type UnitExtra } from './types.js';
@@ -45,6 +46,8 @@ export interface ProposalRow {
   sources: unknown[];
   base_version: number | null;
   domain: string;
+  /** 이 제안이 해결하는 이슈 */
+  issue_id?: string | null;
   status: 'pending' | 'approved' | 'rejected' | 'auto_approved' | 'withdrawn';
   checks: Checks;
   proposed_by: Actor;
@@ -618,6 +621,7 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
 
   const id = 'pr_' + ulid();
   const actor = actorOf(p);
+  const issueId = input.issue ? await issueForProposal(p, input.issue) : null;
   const resent = await tx(async c => {
     if (p.auth !== 'system') {
       // 같은 사람의 제안은 차례로 처리한다(한도 세기와 같은 제안 찾기가 저장과 엇갈리지 않게)
@@ -633,14 +637,20 @@ export async function propose(p: Principal, raw: ProposeInput, opts: { restore?:
           [p.user, input.action, input.target_id ?? null, input.unit ?? null, input.base_version ?? null]
         )
       ).rows[0];
-      if (same) return same;
+      if (same) {
+        // 이슈 없이 냈던 제안을 이슈와 함께 다시 보냈으면 그 이슈에 건다
+        if (issueId && (await c.query('UPDATE proposals SET issue_id = $2 WHERE id = $1 AND issue_id IS NULL', [same.id, issueId])).rowCount)
+          await moveIssueForProposal(c, issueId, same.id, 'proposed', actor);
+        return same;
+      }
     }
     await checkPendingLimit(c);
     await c.query(
-      `INSERT INTO proposals (id, action, target_id, unit, reason, sources, base_version, domain, checks, proposed_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-      [id, input.action, input.target_id ?? null, input.unit ?? null, input.reason, JSON.stringify(input.sources ?? []), input.base_version ?? null, domain, checks, actor]
+      `INSERT INTO proposals (id, action, target_id, unit, reason, sources, base_version, domain, checks, proposed_by, issue_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [id, input.action, input.target_id ?? null, input.unit ?? null, input.reason, JSON.stringify(input.sources ?? []), input.base_version ?? null, domain, checks, actor, issueId]
     );
+    if (issueId) await moveIssueForProposal(c, issueId, id, 'proposed', actor);
     await audit(c, actor, 'propose', id, { action: input.action, target_id: input.target_id ?? null });
     await audit(c, { kind: 'system', user: null }, 'check', id, { checks });
     return undefined;
@@ -979,6 +989,7 @@ function decideTx(p: Principal, id: string, d: Decision, domains: DomainRow[], s
     await audit(c, actor, d.audit_action ?? (d.decision === 'approve_with_edits' ? 'approve_with_edits' : status === 'auto_approved' ? 'auto_approve' : 'approve'), id, {
       unit_id: unitId, version, edits: d.edits ?? null, supersede, acknowledge_conflicts: !!d.acknowledge_conflicts
     });
+    if (pr.issue_id) await moveIssueForProposal(c, pr.issue_id, id, 'applied', actor);
     return { status, result_version: version, unit_id: unitId };
   });
 }

@@ -6,10 +6,10 @@
 
 | 구성 요소 | 위치 | 내용 |
 | --- | --- | --- |
-| MCP 서버 | `src/mcp.ts` | `/mcp` Streamable HTTP. 도구 7개, MCP prompts, Skills 확장. 2026-07-28과 2025-11-25 요청을 함께 받는다 |
+| MCP 서버 | `src/mcp.ts` | `/mcp` Streamable HTTP. 도구 9개, MCP prompts, Skills 확장. 2026-07-28과 2025-11-25 요청을 함께 받는다 |
 | 코어 서비스 | `src/core/` | 목록·검색·본문, 제안·검사·검토·반영, 스킬·프롬프트, 권한, 사용 로그, 작업 큐 |
 | REST API | `src/rest.ts` | `/api`. 뷰 페이지가 쓰고, MCP 도구와 같은 코어 함수를 부른다 |
-| 뷰 페이지 | `web/` | React SPA. 탐색, 단위 상세, 검토 큐, 스킬과 프롬프트, 사용 로그, 설정. 디자인 시스템은 Radix Themes([규칙](docs/design.md#디자인-시스템)) |
+| 뷰 페이지 | `web/` | React SPA. 탐색, 단위 상세, 검토 큐, 스킬과 프롬프트, 사용 로그, 설정, 작업 관리(이슈, 사이클, 받은편지함). 디자인 시스템은 Radix Themes([규칙](docs/design.md#디자인-시스템)) |
 | 인증 | `src/auth.ts` | OAuth 액세스 토큰(Keycloak 발급 JWT) 또는 개인 액세스 토큰 |
 | DB | `migrations/` | PostgreSQL 18 + pgvector(벡터 검색) + pg_bigm 1.2(한국어 2-gram 키워드 색인) |
 | 임베딩 | `src/core/embed.ts` | Ollama 호환 `/api/embed`, 기본 BGE-M3(1024차원). 사내 지식이 외부 API로 나가지 않는다 |

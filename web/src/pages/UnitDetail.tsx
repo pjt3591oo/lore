@@ -4,8 +4,6 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { Badge, Box, Button, Card, Code, DataList, Flex, Grid, Heading, IconButton, Link, Separator, Table, Tabs, Text, TextArea, TextField, Tooltip } from '@radix-ui/themes';
 import { CopyIcon, ExternalLinkIcon, FileIcon } from '@radix-ui/react-icons';
 import { api } from '../api';
-import { UnitIssues } from './Issues';
-import { IssueKeyInput } from '../work';
 import { ACTION_LABEL, Diff, EmptyRow, ErrorBox, Field, Loadable, Markdown, Muted, Notice, RLink, STATUS_LABEL, SectionTitle, StatusBadge, TypeBadge, actorText, fmtDate, useLoad } from '../ui';
 
 const EXTRA_LABELS: Record<string, string> = {
@@ -196,7 +194,6 @@ export function UnitDetail() {
                           </Flex>
                         </>
                       )}
-                      <UnitIssues unit={u} />
                     </Box>
 
                     <Flex direction="column" gap="4">
@@ -447,7 +444,6 @@ function EditForm({ unit, onDone }: { unit: any; onDone: () => void }) {
   const [body, setBody] = useState(unit.body);
   const [tags, setTags] = useState(unit.tags.join(', '));
   const [reason, setReason] = useState('');
-  const [issue, setIssue] = useState('');
   const [err, setErr] = useState<Error | null>(null);
   const [res, setRes] = useState<any>(null);
   return (
@@ -463,7 +459,7 @@ function EditForm({ unit, onDone }: { unit: any; onDone: () => void }) {
             if (body !== unit.body) patch.body = body;
             const t = tags.split(',').map((s: string) => s.trim()).filter(Boolean);
             if (t.join(',') !== unit.tags.join(',')) patch.tags = t;
-            const r = await api(`/units/${unit.id}/edit`, { method: 'POST', body: { unit: patch, reason, base_version: unit.version, issue: issue.trim() || undefined } });
+            const r = await api(`/units/${unit.id}/edit`, { method: 'POST', body: { unit: patch, reason, base_version: unit.version } });
             setRes(r);
             if (r.status !== 'pending') onDone();
           } catch (x) {
@@ -488,9 +484,6 @@ function EditForm({ unit, onDone }: { unit: any; onDone: () => void }) {
           <Separator size="4" />
           <Field label="변경 이유">
             <TextField.Root value={reason} required onChange={e => setReason(e.target.value)} />
-          </Field>
-          <Field label="해결하는 이슈" hint="선택. 반영되면 이슈가 완료된다">
-            <IssueKeyInput value={issue} onChange={setIssue} />
           </Field>
           <Flex justify="end">
             <Button type="submit">반영</Button>

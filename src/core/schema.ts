@@ -92,7 +92,6 @@ export const proposeInputSchema = z.object({
   unit: unitPatchSchema.optional().describe('create는 전체 필드, update는 바꿀 필드만'),
   reason: z.string().trim().min(1).max(2000).describe('변경 이유'),
   sources: z.array(sourceSchema).max(50).optional().describe('근거 출처. create, update에 필수'),
-  base_version: z.number().int().positive().optional().describe('update 시 읽은 시점의 버전'),
-  issue: z.string().max(30).optional().describe('이 제안이 해결하는 이슈 키(예: LORE-12). 승인되면 이슈가 완료된다')
+  base_version: z.number().int().positive().optional().describe('update 시 읽은 시점의 버전')
 });
 export type ProposeInput = z.infer<typeof proposeInputSchema>;

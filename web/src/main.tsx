@@ -1,15 +1,28 @@
 import { StrictMode, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, useNavigate } from 'react-router-dom';
-import { Box, Button, Card, Container, Flex, Separator, Text, TextField, Theme } from '@radix-ui/themes';
-import { LockClosedIcon } from '@radix-ui/react-icons';
+import { BrowserRouter, Link as RouterLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { Avatar, Badge, Box, Button, Card, Container, DropdownMenu, Flex, Heading, IconButton, Separator, TabNav, Text, TextField, Theme, Tooltip } from '@radix-ui/themes';
+import { ExitIcon, LockClosedIcon, MoonIcon, SunIcon } from '@radix-ui/react-icons';
 import { ApiError, api, finishOAuth, getToken, logout, setToken, startOAuth } from './api';
 import { ErrorBox, Field } from './ui';
-import { Logo, Shell } from './Shell';
-import type { Me } from './work';
+import { Explore } from './pages/Explore';
+import { UnitDetail } from './pages/UnitDetail';
+import { ReviewQueue, ReviewDetail } from './pages/Review';
+import { Skills } from './pages/Skills';
+import { Usage } from './pages/Usage';
+import { Settings } from './pages/Settings';
 import 'pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css';
 import '@radix-ui/themes/styles.css';
 import './style.css';
+
+interface Me {
+  user: string;
+  groups: string[];
+  scopes: string[];
+  can_propose?: boolean;
+  auth: string;
+  admin: boolean;
+}
 
 type Appearance = 'light' | 'dark';
 const APPEARANCE_KEY = 'lore.appearance';
@@ -18,6 +31,19 @@ function initialAppearance(): Appearance {
   const saved = localStorage.getItem(APPEARANCE_KEY);
   if (saved === 'light' || saved === 'dark') return saved;
   return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function Logo({ size = 'md' }: { size?: 'md' | 'lg' }) {
+  return (
+    <Flex align="center" gap="2">
+      <Box className={`logo-mark logo-${size}`} aria-hidden>
+        L
+      </Box>
+      <Text weight="bold" size={size === 'lg' ? '6' : '4'} style={{ letterSpacing: '-0.01em' }}>
+        Lore
+      </Text>
+    </Flex>
+  );
 }
 
 function Login({ onLogin }: { onLogin: () => void }) {
@@ -119,6 +145,91 @@ function OAuthCallback({ onLogin }: { onLogin: () => void }) {
     <Container size="1" p="6">
       {err ? <ErrorBox error={err} /> : <Text color="gray">로그인 중…</Text>}
     </Container>
+  );
+}
+
+const NAV = [
+  { to: '/', label: '탐색', match: (p: string) => p === '/' || p.startsWith('/units') },
+  { to: '/review', label: '검토 큐', match: (p: string) => p.startsWith('/review') },
+  { to: '/skills', label: '스킬과 프롬프트', match: (p: string) => p.startsWith('/skills') },
+  { to: '/usage', label: '사용 로그', match: (p: string) => p.startsWith('/usage') },
+  { to: '/settings', label: '설정', match: (p: string) => p.startsWith('/settings') }
+];
+
+function Shell({ me, onLogout, appearance, toggleAppearance }: { me: Me; onLogout: () => void; appearance: Appearance; toggleAppearance: () => void }) {
+  const { pathname } = useLocation();
+  return (
+    <>
+      <header className="topbar">
+        <Container size="4" px="5">
+          <Flex align="center" gap="5" height="56px">
+            <RouterLink to="/" className="plain" aria-label="Lore 처음으로">
+              <Logo />
+            </RouterLink>
+            <TabNav.Root className="mainnav" size="2">
+              {NAV.map(n => (
+                <TabNav.Link key={n.to} asChild active={n.match(pathname)}>
+                  <RouterLink to={n.to}>{n.label}</RouterLink>
+                </TabNav.Link>
+              ))}
+            </TabNav.Root>
+            <Flex align="center" gap="2" ml="auto">
+              <Tooltip content={appearance === 'dark' ? '밝은 화면' : '어두운 화면'}>
+                <IconButton variant="ghost" color="gray" onClick={toggleAppearance} aria-label="화면 밝기 전환">
+                  {appearance === 'dark' ? <SunIcon /> : <MoonIcon />}
+                </IconButton>
+              </Tooltip>
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger>
+                  <button className="avatar-btn" aria-label="내 계정">
+                    <Avatar size="2" radius="full" fallback={me.user.slice(0, 1).toUpperCase()} color="indigo" variant="soft" />
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Content align="end" style={{ minWidth: 220 }}>
+                  <Box px="2" py="1">
+                    <Flex align="center" gap="2">
+                      <Text weight="medium">{me.user}</Text>
+                      {me.admin && (
+                        <Badge size="1" color="indigo">
+                          관리자
+                        </Badge>
+                      )}
+                    </Flex>
+                    <Text as="div" size="1" color="gray" mt="1">
+                      {me.groups.join(', ') || '그룹 없음'}
+                    </Text>
+                    <Text as="div" size="1" color="gray">
+                      {me.auth === 'oauth' ? 'OAuth' : '액세스 토큰'} · {me.scopes.join(', ')}
+                    </Text>
+                  </Box>
+                  <DropdownMenu.Separator />
+                  <DropdownMenu.Item asChild>
+                    <RouterLink to="/settings">설정</RouterLink>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item color="red" onSelect={onLogout}>
+                    <ExitIcon /> 로그아웃
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Root>
+            </Flex>
+          </Flex>
+        </Container>
+      </header>
+      <Container size="4" px="5" py="6" asChild>
+        <main>
+          <Routes>
+            <Route path="/" element={<Explore />} />
+            <Route path="/units/:id" element={<UnitDetail />} />
+            <Route path="/review" element={<ReviewQueue canPropose={me.can_propose !== false} />} />
+            <Route path="/review/:id" element={<ReviewDetail />} />
+            <Route path="/skills" element={<Skills />} />
+            <Route path="/usage" element={<Usage />} />
+            <Route path="/settings" element={<Settings me={me} />} />
+            <Route path="*" element={<Heading size="5">찾는 화면이 없다</Heading>} />
+          </Routes>
+        </main>
+      </Container>
+    </>
   );
 }
 

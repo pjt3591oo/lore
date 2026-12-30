@@ -29,7 +29,8 @@ const issueFields = {
   cycle_id: z.string().nullable(),
   due_on: date.nullable().describe('마감일 YYYY-MM-DD'),
   estimate: z.number().int().min(0).max(100).nullable(),
-  unit_ids: z.array(z.string().regex(/^ku_/)).max(50).describe('관련 지식 단위 id')
+  unit_ids: z.array(z.string().regex(/^ku_/)).max(50).describe('관련 지식 단위 id'),
+  blocked_by: z.array(z.string().max(30)).max(20).describe('이 이슈를 막는 이슈 키. 넣은 목록으로 통째로 바꾼다')
 };
 export const issuePatchSchema = z.object(issueFields).partial();
 export const issueCreateSchema = issuePatchSchema.extend({ project: z.string().min(1).describe('프로젝트 키(예: LORE)'), title: issueFields.title });
@@ -44,7 +45,7 @@ export const projectCreateSchema = z.object({
 });
 export const cycleSchema = z.object({ name: z.string().trim().min(1).max(100), starts_on: date, ends_on: date });
 
-export interface Project { key: string; name: string; description: string; domain: string; created_at: string }
+export interface Project { key: string; name: string; description: string; domain: string; created_at: string; archived_at: string | null }
 
 export interface Issue {
   id: string;
@@ -68,9 +69,12 @@ export interface Issue {
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+  /** 이 이슈를 막는, 끝나지 않은 이슈가 있다 */
+  blocked: boolean;
 }
 
-const SELECT_ISSUE = `SELECT i.*, i.project_key || '-' || i.number AS key, pa.project_key || '-' || pa.number AS parent_key, cy.name AS cycle_name
+const SELECT_ISSUE = `SELECT i.*, i.project_key || '-' || i.number AS key, pa.project_key || '-' || pa.number AS parent_key, cy.name AS cycle_name,
+    EXISTS (SELECT 1 FROM issue_blocks b JOIN issues x ON x.id = b.blocker_id WHERE b.blocked_id = i.id AND x.status NOT IN ('done','canceled')) AS blocked
   FROM issues i JOIN projects p ON p.key = i.project_key LEFT JOIN issues pa ON pa.id = i.parent_id LEFT JOIN cycles cy ON cy.id = i.cycle_id`;
 
 export function requireWrite(p: Principal) {
@@ -82,9 +86,9 @@ export async function listProjects(p: Principal) {
   const domains = await loadDomains();
   const rows = (
     await db().query(
-      `SELECT p.key, p.name, p.description, p.domain, p.created_at,
+      `SELECT p.key, p.name, p.description, p.domain, p.created_at, p.archived_at,
               (SELECT count(*)::int FROM issues i WHERE i.project_key = p.key AND i.status NOT IN ('done','canceled')) AS open_issues
-         FROM projects p WHERE p.domain = ANY($1) ORDER BY p.name, p.key`,
+         FROM projects p WHERE p.domain = ANY($1) ORDER BY (p.archived_at IS NOT NULL), p.name, p.key`,
       [await readableDomains(p)]
     )
   ).rows as (Project & { open_issues: number })[];
@@ -115,11 +119,11 @@ export async function createProject(p: Principal, raw: z.infer<typeof projectCre
   });
 }
 
-export async function updateProject(p: Principal, key: string, raw: { name?: string; description?: string }) {
+export async function updateProject(p: Principal, key: string, raw: { name?: string; description?: string; archived?: boolean }) {
   const b = cleanInput(raw);
   const pr = await projectFor(p, key);
   await requireManager(p, pr.domain);
-  await db().query('UPDATE projects SET name = COALESCE($2, name), description = COALESCE($3, description) WHERE key = $1', [pr.key, b.name ?? null, b.description ?? null]);
+  await db().query('UPDATE projects SET name = COALESCE($2, name), description = COALESCE($3, description), archived_at = CASE WHEN $4::boolean IS NULL THEN archived_at WHEN $4 THEN COALESCE(archived_at, now()) END WHERE key = $1', [pr.key, b.name ?? null, b.description ?? null, b.archived ?? null]);
   await audit(null, actorOf(p), 'project_update', pr.key, b);
   return { key: pr.key };
 }
@@ -131,6 +135,14 @@ export async function projectMembers(p: Principal, key: string): Promise<string[
   const rows = (await db().query<{ name: string; groups: string[] }>('SELECT name, groups FROM principals ORDER BY name')).rows;
   return rows.filter(r => canReadGroups({ user: r.name, groups: r.groups, scopes: [], auth: 'pat' }, groups)).map(r => r.name);
 }
+
+/** 이 프로젝트에서 쓰는 라벨(많이 쓰는 것부터) */
+export async function projectLabels(p: Principal, key: string): Promise<string[]> {
+  const pr = await projectFor(p, key);
+  return (await db().query<{ l: string }>('SELECT l FROM issues, unnest(labels) l WHERE project_key = $1 GROUP BY l ORDER BY count(*) DESC, l LIMIT 200', [pr.key])).rows.map(r => r.l);
+}
+
+const archivedError = () => new LoreError('conflict', '보관한 프로젝트다.', '프로젝트를 다시 연 뒤에 만든다.');
 
 // ── 이슈 ──
 async function findIssue(p: Principal, ref: string, lock?: Tx): Promise<Issue> {
@@ -164,7 +176,7 @@ export async function issueBrief(p: Principal, id: string): Promise<{ key: strin
   return r ? { key: r.key, title: r.title } : null;
 }
 
-export interface IssueFilter { project?: string; status?: string[]; assignee?: string; cycle?: string; unit?: string; parent_id?: string; q?: string; limit?: number }
+export interface IssueFilter { project?: string; status?: string[]; assignee?: string; cycle?: string; unit?: string; label?: string; priority?: number; q?: string; limit?: number }
 
 export async function listIssues(p: Principal, f: IssueFilter): Promise<{ issues: Issue[]; total: number }> {
   if (f.project) await projectFor(p, f.project);
@@ -180,7 +192,10 @@ export async function listIssues(p: Principal, f: IssueFilter): Promise<{ issues
   else if (f.assignee) add('i.assignee = ?', f.assignee === 'me' ? p.user : f.assignee);
   if (f.cycle === 'none') where.push('i.cycle_id IS NULL');
   else if (f.cycle) add('i.cycle_id = ?', f.cycle);
-  if (f.parent_id) add('i.parent_id = ?', f.parent_id);
+  if (f.label) add('? = ANY(i.labels)', f.label);
+  if (f.priority !== undefined) add('i.priority = ?', f.priority);
+  // 여러 프로젝트에 걸친 담당 목록에는 보관한 프로젝트의 이슈를 섞지 않는다
+  if (f.assignee && !f.project) where.push('p.archived_at IS NULL');
   if (f.unit) {
     if (!(await readableUnits(p, [f.unit])).length) return { issues: [], total: 0 };
     add('? = ANY(i.unit_ids)', f.unit);
@@ -205,8 +220,12 @@ export async function getIssue(p: Principal, ref: string) {
   const units = await readableUnits(p, issue.unit_ids);
   const readable = await readableDomains(p);
   const children = (await db().query(`${SELECT_ISSUE} WHERE i.parent_id = $1 ORDER BY i.number`, [issue.id])).rows as Issue[];
-  const comments = (await db().query('SELECT id, author, body, created_at FROM issue_comments WHERE issue_id = $1 ORDER BY created_at, id', [issue.id])).rows;
+  const comments = (await db().query('SELECT id, author, body, created_at, edited_at FROM issue_comments WHERE issue_id = $1 ORDER BY created_at, id', [issue.id])).rows;
   const activity = (await db().query(`SELECT id, at, actor, action, detail FROM audit_log WHERE target = $1 AND action IN ('issue_create','issue_update') ORDER BY id`, [issue.id])).rows;
+  const related = async (mine: string, other: string) =>
+    (await db().query(`${SELECT_ISSUE} JOIN issue_blocks b ON b.${other} = i.id WHERE b.${mine} = $1 ORDER BY i.number`, [issue.id])).rows.map(i => ({ key: i.key as string, title: i.title as string, status: i.status as IssueStatus }));
+  const blocked_by = await related('blocked_id', 'blocker_id');
+  const blocks = await related('blocker_id', 'blocked_id');
   const proposals = (
     await db().query(
       `SELECT pr.id, pr.action, pr.status, pr.reason, pr.created_at FROM proposals pr LEFT JOIN units u ON u.id = pr.target_id
@@ -214,14 +233,14 @@ export async function getIssue(p: Principal, ref: string) {
       [issue.id, readable]
     )
   ).rows;
-  return { issue: { ...issue, unit_ids: units.map(u => u.id) }, units, children: await hideUnits(p, children), comments, activity, proposals, can_edit: p.scopes.includes('propose'), url: `${config.publicUrl}/issues/${issue.key}` };
+  return { issue: { ...issue, unit_ids: units.map(u => u.id) }, units, children: await hideUnits(p, children), blocked_by, blocks, comments, activity, proposals, can_edit: p.scopes.includes('propose'), url: `${config.publicUrl}/issues/${issue.key}` };
 }
 
 type Values = Pick<Issue, 'title' | 'description' | 'status' | 'priority' | 'assignee' | 'labels' | 'parent_id' | 'cycle_id' | 'due_on' | 'estimate' | 'unit_ids'>;
 
 /** 입력을 저장할 값으로 바꾸며 가리키는 것(담당자, 상위 이슈, 사이클, 단위)을 검사한다 */
 async function resolve(p: Principal, project: string, patch: IssuePatch, cur?: Issue): Promise<{ values: Partial<Values>; names: { parent?: string | null; cycle?: string | null } }> {
-  const { parent, ...rest } = cleanInput(patch);
+  const { parent, blocked_by: _, ...rest } = cleanInput(patch);
   const values: Partial<Values> = { ...rest };
   const names: { parent?: string | null; cycle?: string | null } = {};
   if (values.assignee) {
@@ -267,13 +286,34 @@ async function resolve(p: Principal, project: string, patch: IssuePatch, cur?: I
   return { values, names };
 }
 
+/** 이 이슈를 막는 이슈를 바꾼다. 서로 막아 아무것도 시작하지 못하는 고리는 만들지 않는다. 프로젝트 행을 잠근 뒤에 부른다. */
+async function setBlockers(c: Tx, p: Principal, issue: { id: string; project_key: string }, refs: string[]): Promise<Record<string, unknown>> {
+  const next = new Map<string, string>();
+  for (const ref of refs) {
+    const b = await findIssue(p, ref);
+    if (b.project_key !== issue.project_key) throw new LoreError('invalid_argument', '막는 이슈는 같은 프로젝트에 있어야 한다.', '');
+    next.set(b.id, b.key);
+  }
+  const old = (await c.query(`SELECT i.id, i.project_key || '-' || i.number AS key FROM issue_blocks b JOIN issues i ON i.id = b.blocker_id WHERE b.blocked_id = $1 ORDER BY i.number`, [issue.id])).rows as { id: string; key: string }[];
+  const loop = await c.query(
+    `WITH RECURSIVE down AS (SELECT $1::text AS id UNION SELECT b.blocked_id FROM issue_blocks b JOIN down d ON b.blocker_id = d.id) SELECT 1 FROM down WHERE id = ANY($2)`,
+    [issue.id, [...next.keys()]]
+  );
+  if (loop.rowCount) throw new LoreError('invalid_argument', '서로 막는 관계는 만들 수 없다.', '');
+  if (old.length === next.size && old.every(o => next.has(o.id))) return {};
+  await c.query('DELETE FROM issue_blocks WHERE blocked_id = $1', [issue.id]);
+  await c.query('INSERT INTO issue_blocks (blocker_id, blocked_id) SELECT unnest($2::text[]), $1', [issue.id, [...next.keys()]]);
+  return { blocked_by: [old.map(o => o.key), [...next.values()]] };
+}
+
 export async function createIssue(p: Principal, input: IssueCreate) {
   requireWrite(p);
   const { project, ...patch } = input;
   const pr = await projectFor(p, project);
   return tx(async c => {
     // 프로젝트 행을 잠가 번호를 차례로 준다
-    const number = (await c.query('UPDATE projects SET next_number = next_number + 1 WHERE key = $1 RETURNING next_number - 1 AS n', [pr.key])).rows[0].n as number;
+    const number = (await c.query('UPDATE projects SET next_number = next_number + 1 WHERE key = $1 AND archived_at IS NULL RETURNING next_number - 1 AS n', [pr.key])).rows[0]?.n as number | undefined;
+    if (number === undefined) throw archivedError();
     const { values: v } = await resolve(p, pr.key, patch);
     const id = 'is_' + ulid();
     const status = v.status ?? 'backlog';
@@ -282,6 +322,7 @@ export async function createIssue(p: Principal, input: IssueCreate) {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, CASE WHEN $16 THEN now() END)`,
       [id, pr.key, number, v.title, v.description ?? '', status, v.priority ?? 0, v.assignee ?? null, v.labels ?? [], v.parent_id ?? null, v.cycle_id ?? null, v.due_on ?? null, v.estimate ?? null, v.unit_ids ?? [], actorOf(p), CLOSED.includes(status)]
     );
+    if (patch.blocked_by?.length) await setBlockers(c, p, { id, project_key: pr.key }, patch.blocked_by);
     const key = `${pr.key}-${number}`;
     await audit(c, actorOf(p), 'issue_create', id, { key, assignee: v.assignee ?? null });
     return { id, key, url: `${config.publicUrl}/issues/${key}` };
@@ -293,17 +334,18 @@ export async function updateIssue(p: Principal, ref: string, patch: IssuePatch) 
   return tx(async c => {
     const cur0 = await findIssue(p, ref);
     // 상위 이슈를 서로에게 동시에 걸어 고리가 생기지 않게 프로젝트 단위로 차례를 세운다
-    if (patch.parent) await c.query('SELECT 1 FROM projects WHERE key = $1 FOR UPDATE', [cur0.project_key]);
+    if (patch.parent || patch.blocked_by) await c.query('SELECT 1 FROM projects WHERE key = $1 FOR UPDATE', [cur0.project_key]);
     const cur = await findIssue(p, ref, c);
     const { values, names } = await resolve(p, cur.project_key, patch, cur);
-    await write(c, cur, values, actorOf(p), names);
+    const rel = patch.blocked_by ? await setBlockers(c, p, cur, patch.blocked_by) : {};
+    await write(c, cur, values, actorOf(p), names, undefined, rel);
     return { key: cur.key };
   });
 }
 
 /** 바뀐 항목만 저장하고 활동 기록을 남긴다 */
-async function write(c: Tx, cur: Issue, values: Partial<Values>, actor: Actor, names: { parent?: string | null; cycle?: string | null } = {}, note?: Record<string, unknown>) {
-  const changes: Record<string, unknown> = {};
+async function write(c: Tx, cur: Issue, values: Partial<Values>, actor: Actor, names: { parent?: string | null; cycle?: string | null } = {}, note?: Record<string, unknown>, rel: Record<string, unknown> = {}) {
+  const changes: Record<string, unknown> = { ...rel };
   const sets: string[] = [];
   const args: unknown[] = [cur.id];
   for (const [k, v] of Object.entries(values)) {
@@ -318,11 +360,24 @@ async function write(c: Tx, cur: Issue, values: Partial<Values>, actor: Actor, n
     else if (k === 'cycle_id') changes.cycle = [cur.cycle_name, names.cycle ?? null];
     else changes[k] = [old, v];
   }
-  if (!sets.length) return false;
+  if (!Object.keys(changes).length) return false;
   if (values.status && values.status !== cur.status) sets.push(`completed_at = ${CLOSED.includes(values.status) ? 'COALESCE(completed_at, now())' : 'NULL'}`);
-  await c.query(`UPDATE issues SET ${sets.join(', ')}, updated_at = now() WHERE id = $1`, args);
+  await c.query(`UPDATE issues SET ${[...sets, 'updated_at = now()'].join(', ')} WHERE id = $1`, args);
   await audit(c, actor, 'issue_update', cur.id, { key: cur.key, changes, ...note });
   return true;
+}
+
+/** 글에서 @이름으로 부른 프로젝트 구성원. 뒤에 조사가 붙어도(@minji가) 찾고, 메일 주소는 언급으로 보지 않는다. */
+async function mentionsIn(p: Principal, project: string, text: string): Promise<string[]> {
+  if (!text.includes('@')) return [];
+  const out: string[] = [];
+  // 긴 이름부터 찾아 지운다. 짧은 이름이 긴 이름의 앞부분과 겹쳐도 엉뚱한 사람을 부르지 않는다.
+  for (const m of (await projectMembers(p, project)).sort((a, b) => b.length - a.length)) {
+    const re = new RegExp(`(?<![\\p{L}\\p{N}._-])@${m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_])`, 'gu');
+    if (re.test(text)) out.push(m);
+    text = text.replace(re, ' ');
+  }
+  return out;
 }
 
 export async function commentIssue(p: Principal, ref: string, body: string) {
@@ -330,9 +385,31 @@ export async function commentIssue(p: Principal, ref: string, body: string) {
   return tx(async c => {
     const issue = await findIssue(p, ref, c);
     const id = 'ic_' + ulid();
-    await c.query('INSERT INTO issue_comments (id, issue_id, author, body) VALUES ($1,$2,$3,$4)', [id, issue.id, actorOf(p), cleanInput(body)]);
+    const mentions = await mentionsIn(p, issue.project_key, cleanInput(body));
+    await c.query('INSERT INTO issue_comments (id, issue_id, author, body, mentions) VALUES ($1,$2,$3,$4,$5)', [id, issue.id, actorOf(p), cleanInput(body), mentions]);
     await c.query('UPDATE issues SET updated_at = now() WHERE id = $1', [issue.id]);
-    await audit(c, actorOf(p), 'issue_comment', issue.id, { key: issue.key, comment_id: id });
+    await audit(c, actorOf(p), 'issue_comment', issue.id, { key: issue.key, comment_id: id, mentions });
+    return { id };
+  });
+}
+
+/** 자기 댓글만 고치거나(body) 지운다(null). 남의 댓글은 없는 것과 똑같이 답한다. */
+export async function changeComment(p: Principal, ref: string, id: string, body: string | null) {
+  requireWrite(p);
+  return tx(async c => {
+    const issue = await findIssue(p, ref, c);
+    const old = (await c.query(`SELECT mentions FROM issue_comments WHERE id = $1 AND issue_id = $2 AND author->>'user' = $3`, [id, issue.id, p.user])).rows[0];
+    if (!old) throw new LoreError('not_found', '고칠 수 있는 댓글이 없다.', '자기가 쓴 댓글만 고치거나 지울 수 있다.');
+    if (body === null) {
+      await c.query('DELETE FROM issue_comments WHERE id = $1', [id]);
+      await audit(c, actorOf(p), 'issue_comment_delete', issue.id, { key: issue.key, comment_id: id });
+      return { id };
+    }
+    const mentions = await mentionsIn(p, issue.project_key, cleanInput(body));
+    await c.query('UPDATE issue_comments SET body = $2, mentions = $3, edited_at = now() WHERE id = $1', [id, cleanInput(body), mentions]);
+    // 고치면서 새로 부른 사람에게만 소식이 간다
+    const added = mentions.filter(m => !old.mentions.includes(m));
+    await audit(c, actorOf(p), added.length ? 'issue_comment' : 'issue_comment_edit', issue.id, { key: issue.key, comment_id: id, mentions: added, edited: true });
     return { id };
   });
 }
@@ -397,6 +474,7 @@ export async function saveCycle(p: Principal, at: { project?: string; id?: strin
   const old = at.id ? await findCycle(p, at.id) : undefined;
   const pr = await projectFor(p, old?.project_key ?? at.project!);
   await requireManager(p, pr.domain);
+  if (pr.archived_at && !old) throw archivedError();
   if (b.ends_on < b.starts_on) throw new LoreError('invalid_argument', '끝나는 날이 시작하는 날보다 앞선다.', '');
   return tx(async c => {
     await c.query('SELECT 1 FROM projects WHERE key = $1 FOR UPDATE', [pr.key]);

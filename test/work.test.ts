@@ -194,3 +194,62 @@ test('에이전트는 MCP로 이슈를 만들고 고치고 읽는다', async () 
   assert.equal(bad.error!.code, 'invalid_argument');
   await c.close();
 });
+
+test('막는 이슈가 끝나기 전에는 막힌 것으로 보이고, 서로 막을 수는 없다', async () => {
+  const a = await make(dev, { title: '막는 이슈' });
+  const b = await make(dev, { title: '막힌 이슈', blocked_by: [a] });
+  const c = await make(dev, { title: '그다음', blocked_by: [b] });
+  assert.equal((await one(b)).issue.blocked, true);
+  assert.deepEqual((await one(b)).blocked_by.map((x: any) => x.key), [a]);
+  assert.deepEqual((await one(b)).blocks.map((x: any) => x.key), [c]);
+  assert.equal((await patch(dev, `/issues/${a}`, { blocked_by: [c] })).status, 400);
+  assert.equal((await patch(dev, `/issues/${a}`, { blocked_by: [a] })).status, 400);
+  // 동시에 서로 막으려 해도 하나만 된다
+  const x = await make(dev, { title: 'x' }), y = await make(dev, { title: 'y' });
+  const both = await Promise.all([patch(dev, `/issues/${x}`, { blocked_by: [y] }), patch(dev, `/issues/${y}`, { blocked_by: [x] })]);
+  assert.deepEqual(both.map(r => r.status).sort(), [200, 400]);
+  await patch(dev, `/issues/${a}`, { status: 'done' });
+  assert.equal((await one(b)).issue.blocked, false);
+  await patch(dev, `/issues/${b}`, { blocked_by: [] });
+  assert.deepEqual((await one(b)).activity.at(-1).detail.changes, { blocked_by: [[a], []] });
+});
+
+test('댓글에서 부른 사람에게 소식이 가고, 자기 댓글만 고치고 지운다', async () => {
+  const key = await make(lead, { title: '언급 확인' });
+  const mine = async () => (await get(dev, '/inbox')).json.items.find((i: any) => i.title.startsWith(key + ' '));
+  await post(lead, `/issues/${key}/comments`, { body: '문의는 x@dev, @developer에게' });
+  assert.equal(await mine(), undefined, '메일 주소나 다른 이름은 언급이 아니다');
+  const id = (await post(lead, `/issues/${key}/comments`, { body: '@dev가 봐 주세요' })).json.id;
+  assert.match((await mine()).detail, /나를 불렀다/);
+  assert.equal((await patch(dev, `/issues/${key}/comments/${id}`, { body: 'x' })).status, 404);
+  assert.equal((await patch(lead, `/issues/${key}/comments/${id}`, { body: '@dev 확인 부탁' })).status, 200);
+  assert.ok((await one(key)).comments.at(-1).edited_at);
+  assert.equal((await api(port, lead, `/issues/${key}/comments/${id}`, { method: 'DELETE' })).status, 200);
+  assert.equal((await one(key)).comments.length, 1);
+  assert.equal(await mine(), undefined, '지운 댓글의 소식은 사라진다');
+});
+
+test('보관한 프로젝트에는 새 이슈를 만들 수 없고, 다시 열 수 있다', async () => {
+  await post(lead, '/projects', { key: 'OLD', name: '옛 프로젝트', domain: 'eng' });
+  const key = (await post(dev, '/issues', { project: 'OLD', title: '옛 일', assignee: 'me', labels: ['옛'], priority: 2 })).json.key;
+  assert.deepEqual((await get(dev, '/projects/OLD/labels')).json, ['옛']);
+  assert.equal((await get(dev, `/issues?label=${encodeURIComponent('옛')}&priority=2`)).json.total, 1);
+  assert.equal((await patch(dev, '/projects/OLD', { archived: true })).status, 403);
+  assert.equal((await patch(lead, '/projects/OLD', { archived: true })).status, 200);
+  assert.equal((await post(dev, '/issues', { project: 'OLD', title: 'x' })).status, 409);
+  assert.equal((await get(dev, `/issues/${key}`)).status, 200);
+  assert.ok(!(await get(dev, '/issues?assignee=me')).json.issues.some((i: any) => i.key === key));
+  await patch(lead, '/projects/OLD', { name: '새 이름' });
+  assert.ok((await get(dev, '/projects')).json.find((p: any) => p.key === 'OLD').archived_at, '이름만 고치면 보관은 그대로다');
+  await patch(lead, '/projects/OLD', { archived: false });
+  assert.equal((await post(dev, '/issues', { project: 'OLD', title: 'x' })).status, 200);
+});
+
+test('단위를 직접 고치면서 이슈를 걸면 반영과 함께 이슈가 끝난다', async () => {
+  const id = (await post(lead, '/proposals', { action: 'create', unit: { type: 'fact', owner: 'eng-leads', domain: 'eng', title: '당번 교대', summary: '월요일에 바꾼다.', body: '월요일에 바꾼다.' }, reason: 'x', sources: src })).json.proposal_id;
+  const u = (await post(lead, `/proposals/${id}/decision`, { decision: 'approve', acknowledge_conflicts: true })).json.unit_id;
+  const key = await make(lead, { title: '교대 요일 고치기' });
+  const r = await post(lead, `/units/${u}/edit`, { unit: { summary: '화요일에 바꾼다.', body: '화요일에 바꾼다.' }, reason: '변경', base_version: 1, issue: key });
+  assert.equal(r.json.status, 'approved', JSON.stringify(r.json));
+  assert.equal((await one(key)).issue.status, 'done');
+});

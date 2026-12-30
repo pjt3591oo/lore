@@ -212,21 +212,22 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
         project: z.string().max(10).optional().describe('프로젝트 키(예: LORE)'),
         status: z.array(z.enum(ISSUE_STATUSES)).optional().describe('기본값은 끝나지 않은 이슈(backlog, todo, in_progress)'),
         assignee: z.string().optional().describe('사용자 이름, me(나) 또는 none(담당자 없음)'),
+        label: z.string().max(50).optional(),
         query: z.string().max(200).optional().describe('제목·설명에서 찾을 말'),
         limit: z.number().int().min(1).max(100).optional().describe('기본 30')
       }),
-      outputSchema: z.object({ issue: anyObj.optional(), units: z.array(anyObj).optional(), children: z.array(anyObj).optional(), comments: z.array(anyObj).optional(), proposals: z.array(anyObj).optional(), url: z.string().optional(), issues: z.array(anyObj).optional(), total: z.number().optional(), projects: z.array(anyObj).optional() }),
+      outputSchema: z.object({ issue: anyObj.optional(), units: z.array(anyObj).optional(), children: z.array(anyObj).optional(), blocked_by: z.array(anyObj).optional(), blocks: z.array(anyObj).optional(), comments: z.array(anyObj).optional(), proposals: z.array(anyObj).optional(), url: z.string().optional(), issues: z.array(anyObj).optional(), total: z.number().optional(), projects: z.array(anyObj).optional() }),
       annotations: RO
     },
     async args =>
       run(p, 'lore_issues', args, async () => {
-        const brief = (i: Awaited<ReturnType<typeof listIssues>>['issues'][number]) => ({ key: i.key, title: i.title, status: i.status, priority: i.priority, assignee: i.assignee, labels: i.labels, due_on: i.due_on, cycle: i.cycle_name });
+        const brief = (i: Awaited<ReturnType<typeof listIssues>>['issues'][number]) => ({ key: i.key, title: i.title, status: i.status, priority: i.priority, assignee: i.assignee, labels: i.labels, due_on: i.due_on, cycle: i.cycle_name, blocked: i.blocked });
         if (args.key) {
           const { activity: _a, can_edit: _c, children, ...d } = await getIssue(p, args.key);
           return { data: { ...d, children: children.map(brief) }, count: 1 };
         }
-        const r = await listIssues(p, { project: args.project, status: args.status ?? ['backlog', 'todo', 'in_progress'], assignee: args.assignee, q: args.query, limit: args.limit ?? 30 });
-        const projects = (await listProjects(p)).map(x => ({ key: x.key, name: x.name, open_issues: x.open_issues }));
+        const r = await listIssues(p, { project: args.project, status: args.status ?? ['backlog', 'todo', 'in_progress'], assignee: args.assignee, label: args.label, q: args.query, limit: args.limit ?? 30 });
+        const projects = (await listProjects(p)).filter(x => !x.archived_at).map(x => ({ key: x.key, name: x.name, open_issues: x.open_issues }));
         return { data: { issues: r.issues.map(brief), total: r.total, projects }, count: r.issues.length };
       })
   );

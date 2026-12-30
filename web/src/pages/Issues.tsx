@@ -5,7 +5,7 @@ import { Badge, Box, Button, Card, Flex, Grid, Heading, IconButton, SegmentedCon
 import { Cross2Icon, MagnifyingGlassIcon, Pencil1Icon, PlusIcon } from '@radix-ui/react-icons';
 import { api } from '../api';
 import { ErrorBox, Field, Loadable, Markdown, Muted, Notice, PageHeader, RLink, SectionTitle, StatusBadge, ACTION_LABEL, TypeBadge, actorText, fmtDate, useLoad } from '../ui';
-import { AssigneePick, CyclePick, DueBadge, ISSUE_STATUS, IssueRow, PRIORITY, Person, PriorityIcon, PriorityPick, STATUS_ORDER, StatusMenu, StatusPick, useIssuePatch, useWork } from '../work';
+import { AssigneePick, BlockedBadge, CyclePick, DueBadge, ISSUE_STATUS, IssueRow, PRIORITY, Person, PriorityIcon, PriorityPick, STATUS_ORDER, StatusMenu, StatusPick, useIssuePatch, useWork } from '../work';
 import { RouterTitle } from './shared';
 
 export function IssuesPage() {
@@ -15,7 +15,7 @@ export function IssuesPage() {
   const [err, setErr] = useState<Error | null>(null);
   const patch = useIssuePatch();
   const [q, setQ] = useState(sp.get('q') ?? '');
-  const f = { assignee: sp.get('assignee') ?? '', cycle: sp.get('cycle') ?? '', q: sp.get('q') ?? '' };
+  const f = { label: sp.get('label') ?? '', priority: sp.get('priority') ?? '', assignee: sp.get('assignee') ?? '', cycle: sp.get('cycle') ?? '', q: sp.get('q') ?? '' };
   const board = sp.get('view') === 'board';
   const set = (k: string, v: string) => {
     const n = new URLSearchParams(sp);
@@ -23,10 +23,12 @@ export function IssuesPage() {
     else n.delete(k);
     setSp(n, { replace: true });
   };
-  const list = useLoad<{ issues: any[]; total: number }>(() => api('/issues?' + new URLSearchParams({ project: project!, ...f })), [project, f.assignee, f.cycle, f.q]);
+  const list = useLoad<{ issues: any[]; total: number }>(() => api('/issues?' + new URLSearchParams({ project: project!, ...f })), [project, f.assignee, f.cycle, f.q, f.label, f.priority]);
   useRefresh(tick, list.reload);
   const members = useLoad<string[]>(() => api(`/projects/${project}/members`), [project]);
   const cycles = useLoad<any[]>(() => api(`/projects/${project}/cycles`), [project]);
+  const labels = useLoad<string[]>(() => api(`/projects/${project}/labels`), [project]);
+  useRefresh(tick, labels.reload);
   const move = (key: string, status: string) => {
     setErr(null);
     patch(key, { status }).catch(setErr);
@@ -47,6 +49,8 @@ export function IssuesPage() {
         </form>
         <Filter label="담당자" value={f.assignee} onChange={v => set('assignee', v)} options={[['me', '나'], ['none', '담당자 없음'], ...(members.data ?? []).filter(m => m !== me.user).map(m => [m, m] as [string, string])]} />
         <Filter label="사이클" value={f.cycle} onChange={v => set('cycle', v)} options={[['none', '사이클 없음'], ...(cycles.data ?? []).map(c => [c.id, c.name] as [string, string])]} />
+        <Filter label="우선순위" value={f.priority} onChange={v => set('priority', v)} options={[1, 2, 3, 4, 0].map(n => [String(n), PRIORITY[n]!.label] as [string, string])} />
+        {(!!labels.data?.length || f.label) && <Filter label="라벨" value={f.label} onChange={v => set('label', v)} options={[...new Set([...(f.label ? [f.label] : []), ...(labels.data ?? [])])].map(l => [l, l] as [string, string])} />}
       </Flex>
       {err && <ErrorBox error={err} />}
       <Loadable state={list}>
@@ -54,7 +58,7 @@ export function IssuesPage() {
           <>
             {d.total > d.issues.length && <Notice color="amber">이슈 {d.total}개 가운데 {d.issues.length}개만 보인다. 검색이나 필터로 좁힌다.</Notice>}
             {d.issues.length === 0 ? (
-              <Empty>{f.q || f.assignee || f.cycle ? '조건에 맞는 이슈가 없다.' : '아직 이슈가 없다. 할 일이나 버그, 나중에 할 생각을 적어 둔다.'}
+              <Empty>{Object.values(f).some(Boolean) ? '조건에 맞는 이슈가 없다.' : '아직 이슈가 없다. 할 일이나 버그, 나중에 할 생각을 적어 둔다.'}
                 {me.can_propose !== false && <Button mt="3" onClick={() => newIssue({ project })}><PlusIcon /> 새 이슈</Button>}
               </Empty>
             ) : board ? <Board issues={d.issues} onMove={move} canWrite={me.can_propose !== false} /> : <Grouped issues={d.issues} onMove={move} />}
@@ -111,7 +115,9 @@ export function Grouped({ issues, onMove }: { issues: any[]; onMove: (key: strin
 
 function Board({ issues, onMove, canWrite }: { issues: any[]; onMove: (key: string, status: string) => void; canWrite: boolean }) {
   const [over, setOver] = useState('');
+  const canceled = issues.filter(i => i.status === 'canceled').length;
   return (
+    <>
     <div className="board">
       {['backlog', 'todo', 'in_progress', 'done'].map(s => {
         const rows = issues.filter(i => i.status === s);
@@ -134,7 +140,7 @@ function Board({ issues, onMove, canWrite }: { issues: any[]; onMove: (key: stri
                   <Flex justify="between" align="center"><Muted size="1">{i.key}</Muted><Person name={i.assignee} /></Flex>
                   <RouterTitle to={`/issues/${i.key}`}>{i.title}</RouterTitle>
                   <Flex gap="2" align="center" mt="2" wrap="wrap">
-                    <StatusMenu issue={i} onChange={v => onMove(i.key, v)} /><PriorityIcon value={i.priority} /><DueBadge issue={i} />
+                    <StatusMenu issue={i} onChange={v => onMove(i.key, v)} /><PriorityIcon value={i.priority} /><DueBadge issue={i} /><BlockedBadge issue={i} />
                     {i.labels.map((l: string) => <Badge key={l} color="gray" variant="surface" radius="full">{l}</Badge>)}
                   </Flex>
                 </Card>
@@ -144,6 +150,8 @@ function Board({ issues, onMove, canWrite }: { issues: any[]; onMove: (key: stri
         );
       })}
     </div>
+    {canceled > 0 && <Text as="p" size="1" color="gray" mt="3">취소한 이슈 {canceled}개는 목록에서 본다.</Text>}
+    </>
   );
 }
 
@@ -163,7 +171,7 @@ export function MyIssues() {
   );
 }
 
-const FIELD: Record<string, string> = { title: '제목', status: '상태', priority: '우선순위', assignee: '담당자', labels: '라벨', parent: '상위 이슈', cycle: '사이클', due_on: '마감일', estimate: '추정' };
+const FIELD: Record<string, string> = { title: '제목', status: '상태', priority: '우선순위', assignee: '담당자', labels: '라벨', parent: '상위 이슈', blocked_by: '막는 이슈', cycle: '사이클', due_on: '마감일', estimate: '추정' };
 function changeText(ch: Record<string, any>): string {
   const show = (k: string, v: any) => (v == null || (Array.isArray(v) && !v.length) ? '없음' : k === 'status' ? ISSUE_STATUS[v]?.label ?? v : k === 'priority' ? PRIORITY[v]?.label : Array.isArray(v) ? v.join(', ') : v);
   return Object.entries(ch).map(([k, v]) => (v === true ? `${k === 'description' ? '설명' : '관련 지식'} 고침` : `${FIELD[k] ?? k}: ${show(k, v[0])} → ${show(k, v[1])}`)).join(' · ');
@@ -179,6 +187,17 @@ export function IssueDetail() {
   const [edit, setEdit] = useState<{ title: string; description: string } | null>(null);
   const [comment, setComment] = useState('');
   const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<{ id: string; body: string } | null>(null);
+  const change = async (id: string, body: string | null) => {
+    setErr(null);
+    try {
+      await api(`/issues/${key}/comments/${id}`, body === null ? { method: 'DELETE' } : { method: 'PATCH', body: { body } });
+      setEditing(null);
+      d.reload();
+    } catch (e) {
+      setErr(e as Error);
+    }
+  };
   const save = async (body: Record<string, unknown>) => {
     setErr(null);
     try {
@@ -242,8 +261,16 @@ export function IssueDetail() {
                 </>
               )}
 
+              {[['이 이슈를 막는 이슈', r.blocked_by], ['이 이슈가 막는 이슈', r.blocks]].map(([label, list]) => list.length > 0 && (
+                <Box key={label}>
+                  <SectionTitle>{label}</SectionTitle>
+                  {list.map((b: any) => <Flex key={b.key} gap="2" align="center" mb="1"><Text color={ISSUE_STATUS[b.status]!.color} title={ISSUE_STATUS[b.status]!.label} style={{ display: 'inline-flex' }}>{ISSUE_STATUS[b.status]!.icon}</Text><RLink to={`/issues/${b.key}`}>{b.key} {b.title}</RLink></Flex>)}
+                </Box>
+              ))}
+
               <SectionTitle>관련 지식</SectionTitle>
               <Units units={r.units} ro={ro} onChange={unit_ids => save({ unit_ids })} />
+              {!ro && !['done', 'canceled'].includes(i.status) && <Box mt="3"><RLink to={`/review?new=1&issue=${i.key}`}>이 이슈로 새 지식 제안하기</RLink></Box>}
               {r.proposals.length > 0 && (
                 <>
                   <SectionTitle>지식 제안</SectionTitle>
@@ -255,14 +282,26 @@ export function IssueDetail() {
               <Flex direction="column" gap="3">
                 {timeline.map((t: any) =>
                   t.body !== undefined ? (
-                    <Card key={t.id} size="2"><Flex justify="between" mb="1"><Text size="2" weight="medium">{actorText(t.author)}</Text><Muted size="1">{fmtDate(t.created_at)}</Muted></Flex><Markdown text={t.body} /></Card>
+                    <Card key={t.id} size="2"><Flex justify="between" mb="1"><Text size="2" weight="medium">{actorText(t.author)}</Text><Flex gap="3" align="center"><Muted size="1">{fmtDate(t.created_at)}{t.edited_at && ' · 고침'}</Muted>
+                      {t.author.user === me.user && !ro && editing?.id !== t.id && (
+                        <>
+                          <Button size="1" variant="ghost" color="gray" onClick={() => setEditing({ id: t.id, body: t.body })}>고치기</Button>
+                          <Button size="1" variant="ghost" color="red" onClick={() => confirm('이 댓글을 지울까요? 되돌릴 수 없습니다.') && change(t.id, null)}>지우기</Button>
+                        </>
+                      )}</Flex></Flex>
+                      {editing?.id === t.id ? (
+                        <>
+                          <TextArea rows={4} autoFocus aria-label="댓글 고치기" value={editing!.body} onChange={e => setEditing({ id: t.id, body: e.target.value })} />
+                          <Flex gap="2" justify="end" mt="2"><Button size="1" variant="soft" color="gray" onClick={() => setEditing(null)}>취소</Button><Button size="1" disabled={!editing!.body.trim()} onClick={() => change(t.id, editing!.body)}>저장</Button></Flex>
+                        </>
+                      ) : <Markdown text={t.body} />}</Card>
                   ) : (
                     <Text key={t.id} size="1" color="gray">{actorText(t.actor)} · {t.action === 'issue_create' ? '이슈를 만들었다' : changeText(t.detail.changes)}{t.detail.proposal_id && ' (지식 제안에 따라)'} · {fmtDate(t.at)}</Text>
                   )
                 )}
                 {me.can_propose !== false && (
                   <Box>
-                    <TextArea rows={3} aria-label="댓글" placeholder="댓글 남기기" value={comment} onChange={e => setComment(e.target.value)} onKeyDown={e => (e.ctrlKey || e.metaKey) && e.key === 'Enter' && send()} />
+                    <TextArea rows={3} aria-label="댓글" placeholder="댓글 남기기(@이름으로 부르기)" value={comment} onChange={e => setComment(e.target.value)} onKeyDown={e => (e.ctrlKey || e.metaKey) && e.key === 'Enter' && send()} />
                     <Flex justify="end" mt="2"><Button loading={busy} disabled={!comment.trim()} onClick={send}>댓글 달기</Button></Flex>
                   </Box>
                 )}
@@ -278,6 +317,7 @@ export function IssueDetail() {
               <Field label="추정(점수)"><Commit disabled={ro} type="number" value={i.estimate == null ? '' : String(i.estimate)} onCommit={v => save({ estimate: v === '' ? null : Number(v) })} /></Field>
               <Field label="라벨" hint="쉼표로 나눈다"><Commit disabled={ro} value={i.labels.join(', ')} onCommit={v => save({ labels: v.split(',').map(x => x.trim()).filter(Boolean) })} /></Field>
               <Field label="상위 이슈" hint={`키로 적는다(예: ${i.project_key}-1)`}><Commit disabled={ro} value={i.parent_key ?? ''} onCommit={v => save({ parent: v.trim() || null })} /></Field>
+              <Field label="막는 이슈" hint="키를 쉼표로 나눈다"><Commit disabled={ro} value={r.blocked_by.map((b: any) => b.key).join(', ')} onCommit={v => save({ blocked_by: v.split(',').map(x => x.trim()).filter(Boolean) })} /></Field>
               <Muted size="1">만든 사람 {actorText(i.created_by)}<br />{fmtDate(i.created_at)}{i.completed_at && <><br />끝난 때 {fmtDate(i.completed_at)}</>}</Muted>
             </Flex>
           </Grid>

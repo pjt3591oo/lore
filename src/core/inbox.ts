@@ -24,11 +24,11 @@ export interface InboxItem {
 type Raw = Omit<InboxItem, 'unread' | 'snoozed_until'>;
 
 const STATUS: Record<string, string> = { backlog: '백로그', todo: '할 일', in_progress: '진행 중', done: '완료', canceled: '취소' };
-const FIELD: Record<string, string> = { title: '제목', description: '설명', priority: '우선순위', labels: '라벨', parent: '상위 이슈', cycle: '사이클', due_on: '마감일', estimate: '추정', unit_ids: '관련 지식' };
+const FIELD: Record<string, string> = { title: '제목', description: '설명', priority: '우선순위', labels: '라벨', parent: '상위 이슈', blocked_by: '막는 이슈', cycle: '사이클', due_on: '마감일', estimate: '추정', unit_ids: '관련 지식' };
 const DECISION: Record<string, string> = { approved: '승인됐다', auto_approved: '자동 승인됐다', rejected: '반려됐다' };
 
 function describe(action: string, d: any, me: string): string {
-  if (action === 'issue_comment') return '댓글을 남겼다';
+  if (action === 'issue_comment') return d.mentions?.includes(me) ? '댓글에서 나를 불렀다' : '댓글을 남겼다';
   if (action === 'issue_create') return d.assignee === me ? '나에게 맡겼다' : '이슈를 만들었다';
   const ch = d.changes ?? {};
   const out: string[] = [];
@@ -52,7 +52,9 @@ async function collect(p: Principal): Promise<Raw[]> {
          FROM audit_log a JOIN issues i ON i.id = a.target JOIN projects pj ON pj.key = i.project_key
         WHERE a.action IN ('issue_create','issue_update','issue_comment') AND a.at > now() - make_interval(days => $3)
           AND a.actor->>'user' IS DISTINCT FROM $1 AND pj.domain = ANY($2)
-          AND (i.assignee = $1 OR i.created_by->>'user' = $1 OR EXISTS (SELECT 1 FROM issue_comments ic WHERE ic.issue_id = i.id AND ic.author->>'user' = $1))
+          -- 지운 댓글의 소식은 보이지 않는다
+          AND (a.action <> 'issue_comment' OR EXISTS (SELECT 1 FROM issue_comments ic WHERE ic.id = a.detail->>'comment_id'))
+          AND (i.assignee = $1 OR i.created_by->>'user' = $1 OR EXISTS (SELECT 1 FROM issue_comments ic WHERE ic.issue_id = i.id AND (ic.author->>'user' = $1 OR $1 = ANY(ic.mentions))))
         ORDER BY a.target, a.id DESC`,
       [p.user, readable, DAYS]
     )

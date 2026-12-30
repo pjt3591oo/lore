@@ -37,7 +37,7 @@ export function Shell(p: Props) {
 function Frame({ me, onLogout, appearance, toggleAppearance }: Props) {
   const { pathname, search } = useLocation();
   const nav = useNavigate();
-  const { projects, current, loaded, setCurrent, newIssue, tick } = useWork();
+  const { projects, archived, current, loaded, setCurrent, newIssue, tick } = useWork();
   const [palette, setPalette] = useState(false);
   const [help, setHelp] = useState(false);
   const [menu, setMenu] = useState(false);
@@ -166,6 +166,12 @@ function Frame({ me, onLogout, appearance, toggleAppearance }: Props) {
             {projects.map(p => (
               <DropdownMenu.Item key={p.key} shortcut={p.key} onSelect={() => { setCurrent(p.key); nav(`/projects/${p.key}`); }}>{p.name}</DropdownMenu.Item>
             ))}
+            {archived.length > 0 && (
+              <DropdownMenu.Sub>
+                <DropdownMenu.SubTrigger>보관한 프로젝트</DropdownMenu.SubTrigger>
+                <DropdownMenu.SubContent>{archived.map(p => <DropdownMenu.Item key={p.key} shortcut={p.key} onSelect={() => nav(`/projects/${p.key}`)}>{p.name}</DropdownMenu.Item>)}</DropdownMenu.SubContent>
+              </DropdownMenu.Sub>
+            )}
             {projects.length > 0 && canWrite && <DropdownMenu.Separator />}
             {canWrite ? <DropdownMenu.Item onSelect={() => setCreating(true)}><PlusIcon /> 프로젝트 만들기</DropdownMenu.Item> : !projects.length && <DropdownMenu.Item disabled>볼 수 있는 프로젝트가 없다</DropdownMenu.Item>}
           </DropdownMenu.Content>

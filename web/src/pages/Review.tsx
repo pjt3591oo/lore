@@ -6,6 +6,7 @@ import { CheckIcon, Cross2Icon, Pencil1Icon, PlusIcon } from '@radix-ui/react-ic
 import { api } from '../api';
 import { ACTION_LABEL, EmptyRow, ErrorBox, Field, Loadable, Muted, Notice, PageHeader, RLink, STATUS_LABEL, SectionTitle, StatusBadge, TYPE_LABEL, TypeBadge, actorText, fmtDate, useLoad } from '../ui';
 import { FieldDiff } from './UnitDetail';
+import { IssueKeyInput } from '../work';
 
 const RELATION_LABEL: Record<string, string> = { duplicate: '같은 대상', contradicts: '모순', related: '관련(모순 없음)', unrelated: '무관' };
 const STATUSES = ['pending', 'approved', 'auto_approved', 'rejected', 'withdrawn', 'all'];
@@ -21,7 +22,7 @@ export function ReviewQueue({ canPropose = true }: { canPropose?: boolean }) {
         description="에이전트와 사람이 낸 제안이 자동 검사를 거쳐 여기에 쌓인다. 도메인 소유자가 승인하면 새 버전이 된다."
         actions={
           canPropose && (
-          <Dialog.Root>
+          <Dialog.Root defaultOpen={sp.get('new') === '1'}>
             <Dialog.Trigger>
               <Button>
                 <PlusIcon /> 새 지식 제안
@@ -32,7 +33,7 @@ export function ReviewQueue({ canPropose = true }: { canPropose?: boolean }) {
               <Dialog.Description size="2" color="gray" mb="4">
                 하나의 주제만 담고, 다른 문서 없이 읽어도 이해되게 쓴다.
               </Dialog.Description>
-              <ProposeForm />
+              <ProposeForm issue={sp.get('issue') ?? ''} />
             </Dialog.Content>
           </Dialog.Root>
           )
@@ -464,10 +465,10 @@ export function ReviewDetail() {
   );
 }
 
-function ProposeForm() {
+function ProposeForm({ issue }: { issue: string }) {
   const nav = useNavigate();
   const domains = useLoad(() => api('/domains'), []);
-  const [f, setF] = useState({ type: 'fact', title: '', summary: '', body: '', domain: '', owner: '', tags: '', reason: '', srcTitle: '', srcUrl: '' });
+  const [f, setF] = useState({ type: 'fact', title: '', summary: '', body: '', domain: '', owner: '', tags: '', reason: '', issue, srcTitle: '', srcUrl: '' });
   const [err, setErr] = useState<Error | null>(null);
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF(x => ({ ...x, [k]: e.target.value }));
   return (
@@ -488,6 +489,7 @@ function ProposeForm() {
               action: 'create',
               unit: { type: f.type, title: f.title, summary: f.summary, body: f.body, domain: f.domain, owner: f.owner, tags: f.tags.split(',').map(s => s.trim()).filter(Boolean), sources },
               reason: f.reason,
+              issue: f.issue.trim() || undefined,
               sources
             }
           });
@@ -556,6 +558,9 @@ function ProposeForm() {
           </Grid>
           <Field label="제안 이유">
             <TextField.Root value={f.reason} onChange={set('reason')} required />
+          </Field>
+          <Field label="해결하는 이슈" hint="선택. 승인되면 이슈가 완료된다">
+            <IssueKeyInput value={f.issue} onChange={issue => setF(x => ({ ...x, issue }))} />
           </Field>
           {err && <ErrorBox error={err} />}
         </Flex>

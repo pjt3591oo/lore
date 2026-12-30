@@ -1,5 +1,5 @@
 // 작업 관리 화면이 함께 쓰는 것: 고른 프로젝트, 이슈 상태·우선순위 표시, 새 이슈 창, 단축키.
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useId, useState, type ReactNode } from 'react';
 import { Link as RouterLink, useLocation, useNavigate } from 'react-router-dom';
 import { Avatar, Badge, Button, Dialog, DropdownMenu, Flex, Grid, IconButton, Select, Text, TextArea, TextField, Tooltip } from '@radix-ui/themes';
 import { CheckCircledIcon, CircleBackslashIcon, CircleIcon, CrossCircledIcon, DotsHorizontalIcon, DoubleArrowUpIcon, ChevronUpIcon, ChevronDownIcon, MinusIcon, TimerIcon } from '@radix-ui/react-icons';
@@ -7,7 +7,7 @@ import { api } from './api';
 import { ErrorBox, Field, useLoad } from './ui';
 
 export interface Me { user: string; groups: string[]; scopes: string[]; can_propose?: boolean; auth: string; admin: boolean }
-export interface Project { key: string; name: string; description: string; domain: string; open_issues: number; can_manage: boolean }
+export interface Project { key: string; name: string; description: string; domain: string; open_issues: number; can_manage: boolean; archived_at: string | null }
 
 export const STATUS_ORDER = ['in_progress', 'todo', 'backlog', 'done', 'canceled'];
 export const ISSUE_STATUS: Record<string, { label: string; color: any; icon: ReactNode }> = {
@@ -28,7 +28,9 @@ export const today = () => new Date().toLocaleDateString('en-CA');
 
 interface Ctx {
   me: Me;
+  /** 보관하지 않은 프로젝트 */
   projects: Project[];
+  archived: Project[];
   loaded: boolean;
   current?: Project;
   setCurrent: (key: string) => void;
@@ -47,16 +49,17 @@ export function WorkProvider({ me, children }: { me: Me; children: ReactNode }) 
   const [draft, setDraft] = useState<Record<string, any> | null>(null);
   const [tick, setTick] = useState(0);
   const { pathname } = useLocation();
-  const projects = list.data ?? [];
+  const every = list.data ?? [];
+  const projects = every.filter(p => !p.archived_at);
   // 주소에 프로젝트가 있으면 그 프로젝트가 고른 프로젝트다
   const inPath = /^\/(?:projects\/([A-Z0-9]+)|issues\/([A-Z0-9]+)-\d+)/.exec(pathname);
   const key = inPath?.[1] ?? inPath?.[2] ?? picked;
-  const current = projects.find(p => p.key === key) ?? projects[0];
+  const current = every.find(p => p.key === key && (!p.archived_at || !!inPath)) ?? projects[0];
   useEffect(() => {
-    if (current) localStorage.setItem('lore.project', current.key);
+    if (current && !current.archived_at) localStorage.setItem('lore.project', current.key);
   }, [current?.key]);
   const value: Ctx = {
-    me, projects, current, tick,
+    me, projects, archived: every.filter(p => p.archived_at), current, tick,
     loaded: !!list.data || !!list.error,
     setCurrent: setPicked,
     reloadProjects: list.reload,
@@ -82,7 +85,7 @@ export function WorkProvider({ me, children }: { me: Me; children: ReactNode }) 
 function NewIssue({ prefill, onDone }: { prefill: Record<string, any>; onDone: () => void }) {
   const { projects, current, changed, reloadProjects } = useWork();
   const nav = useNavigate();
-  const [project, setProject] = useState<string>(prefill.project ?? current?.key ?? projects[0]!.key);
+  const [project, setProject] = useState<string>([prefill.project, current?.key].find(k => projects.some(p => p.key === k)) ?? projects[0]!.key);
   const [f, setF] = useState<Record<string, any>>({ title: '', description: '', status: 'todo', priority: 0, assignee: null, cycle_id: null, due_on: null, labels: [], ...prefill, project: undefined });
   const [err, setErr] = useState<Error | null>(null);
   const [busy, setBusy] = useState(false);
@@ -197,6 +200,23 @@ export function DueBadge({ issue }: { issue: any }) {
   return <Badge color={late ? 'red' : open && issue.due_on === today() ? 'amber' : 'gray'} variant="soft">{late ? '지남 ' : ''}{issue.due_on.slice(5).replace('-', '/')}</Badge>;
 }
 
+export function BlockedBadge({ issue }: { issue: any }) {
+  return issue.blocked && !['done', 'canceled'].includes(issue.status) ? <Badge color="red" variant="outline">막힘</Badge> : null;
+}
+
+/** 이슈 키 칸. 끝나지 않은 이슈를 골라 넣거나 키를 적는다. */
+export function IssueKeyInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const { projects, current } = useWork();
+  const id = useId();
+  const list = useLoad<{ issues: any[] }>(() => (projects.length ? api(`/issues?status=in_progress,todo,backlog&limit=100${current ? `&project=${current.key}` : ''}`) : Promise.resolve({ issues: [] })), [current?.key, projects.length]);
+  return (
+    <>
+      <TextField.Root value={value} list={id} placeholder="LORE-12" onChange={e => onChange(e.target.value)} />
+      <datalist id={id}>{list.data?.issues.map(i => <option key={i.key} value={i.key}>{i.title}</option>)}</datalist>
+    </>
+  );
+}
+
 export function Person({ name }: { name: string | null }) {
   return (
     <Tooltip content={name ?? '담당자 없음'}>
@@ -213,6 +233,7 @@ export function IssueRow({ issue, onStatus }: { issue: any; onStatus: (status: s
       <StatusMenu issue={issue} onChange={onStatus} />
       <RouterLink data-row to={`/issues/${issue.key}`} className="row-title plain">{issue.title}</RouterLink>
       <Flex gap="1" align="center" className="row-meta">
+        <BlockedBadge issue={issue} />
         {issue.labels.map((l: string) => <Badge key={l} color="gray" variant="surface" radius="full">{l}</Badge>)}
         {issue.cycle_name && <Badge color="indigo" variant="soft">{issue.cycle_name}</Badge>}
         <DueBadge issue={issue} />

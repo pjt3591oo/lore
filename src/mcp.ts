@@ -1,4 +1,4 @@
-// MCP 서버: lore_ 접두사 도구 7개(읽기 전용 6개, 쓰기 1개) + MCP prompts + Skills 확장.
+// MCP 서버: lore_ 접두사 도구 9개(읽기 전용 7개, 쓰기 2개) + MCP prompts + Skills 확장.
 import { McpServer, type CallToolResult, type McpRequestContext } from '@modelcontextprotocol/server';
 import { SkillCatalog, memorySkillFiles } from '@modelcontextprotocol/server/ext/skills';
 import * as z from 'zod/v4';
@@ -6,6 +6,7 @@ import { SERVER_INSTRUCTIONS, buildGuide } from './guide.js';
 import { SERVER_NAME, SERVER_VERSION } from './config.js';
 import { catalog, read, search, SEARCH_MAX_LIMIT, READ_MAX_IDS } from './core/units.js';
 import { propose } from './core/proposals.js';
+import { ISSUE_STATUSES, getIssue, issuePatchSchema, listIssues, listProjects, saveIssue } from './core/work.js';
 import { promptGet, publishedPrompts, publishedSkills, skillGet } from './core/skills.js';
 import { logToolCall } from './core/usage.js';
 import { proposeInputSchema } from './core/schema.js';
@@ -198,6 +199,50 @@ export async function createLoreServer(ctx: McpRequestContext, p: Principal): Pr
         const r = await propose(p, args);
         return { data: r as unknown as Record<string, unknown>, count: 1, unitIds: args.target_id ? [args.target_id] : [] };
       })
+  );
+
+  server.registerTool(
+    'lore_issues',
+    {
+      title: '이슈 조회',
+      description:
+        '작업 이슈(할 일, 백로그, 개발 티켓)를 본다. key를 넣으면 이슈 하나의 설명·댓글·하위 이슈·관련 지식을, 넣지 않으면 조건에 맞는 목록을 준다. 목록에는 설명이 없다. 지식을 찾을 때는 lore_search를 쓴다.',
+      inputSchema: z.object({
+        key: z.string().max(30).optional().describe('이슈 키(예: LORE-12)'),
+        project: z.string().max(10).optional().describe('프로젝트 키(예: LORE)'),
+        status: z.array(z.enum(ISSUE_STATUSES)).optional().describe('기본값은 끝나지 않은 이슈(backlog, todo, in_progress)'),
+        assignee: z.string().optional().describe('사용자 이름, me(나) 또는 none(담당자 없음)'),
+        label: z.string().max(50).optional(),
+        query: z.string().max(200).optional().describe('제목·설명에서 찾을 말'),
+        limit: z.number().int().min(1).max(100).optional().describe('기본 30')
+      }),
+      outputSchema: z.object({ issue: anyObj.optional(), units: z.array(anyObj).optional(), children: z.array(anyObj).optional(), blocked_by: z.array(anyObj).optional(), blocks: z.array(anyObj).optional(), comments: z.array(anyObj).optional(), proposals: z.array(anyObj).optional(), url: z.string().optional(), issues: z.array(anyObj).optional(), total: z.number().optional(), projects: z.array(anyObj).optional() }),
+      annotations: RO
+    },
+    async args =>
+      run(p, 'lore_issues', args, async () => {
+        const brief = (i: Awaited<ReturnType<typeof listIssues>>['issues'][number]) => ({ key: i.key, title: i.title, status: i.status, priority: i.priority, assignee: i.assignee, labels: i.labels, due_on: i.due_on, cycle: i.cycle_name, blocked: i.blocked });
+        if (args.key) {
+          const { activity: _a, can_edit: _c, children, ...d } = await getIssue(p, args.key);
+          return { data: { ...d, children: children.map(brief) }, count: 1 };
+        }
+        const r = await listIssues(p, { project: args.project, status: args.status ?? ['backlog', 'todo', 'in_progress'], assignee: args.assignee, label: args.label, q: args.query, limit: args.limit ?? 30 });
+        const projects = (await listProjects(p)).filter(x => !x.archived_at).map(x => ({ key: x.key, name: x.name, open_issues: x.open_issues }));
+        return { data: { issues: r.issues.map(brief), total: r.total, projects }, count: r.issues.length };
+      })
+  );
+
+  server.registerTool(
+    'lore_issue_save',
+    {
+      title: '이슈 만들기·고치기',
+      description:
+        '작업 이슈를 만들거나(project와 title) 고친다(key와 바꿀 필드만). comment를 함께 넣으면 댓글을 남긴다. 바로 반영된다. 만들기 전에 lore_issues로 같은 이슈가 있는지 확인한다. 지식 자체를 바꿀 때는 lore_propose를 쓰고, 그 제안의 issue에 이슈 키를 적는다.',
+      inputSchema: issuePatchSchema.extend({ key: z.string().max(30).optional().describe('고칠 이슈 키'), project: z.string().max(10).optional().describe('새 이슈를 만들 프로젝트 키'), comment: z.string().trim().min(1).max(10_000).optional() }),
+      outputSchema: z.object({ key: z.string(), url: z.string() }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+    },
+    async args => run(p, 'lore_issue_save', { key: args.key ?? null, project: args.project ?? null }, async () => ({ data: await saveIssue(p, args), count: 1 }))
   );
 
   // MCP prompts: 지원하는 클라이언트를 위한 추가 경로

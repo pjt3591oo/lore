@@ -71,12 +71,12 @@ describe('0단계: 연결과 인증', () => {
 });
 
 describe('1단계: 읽기 코어', () => {
-  test('도구 7개가 고정 순서로, 읽기 전용 표시와 outputSchema를 갖는다', async () => {
+  test('도구 9개가 고정 순서로, 읽기 전용 표시와 outputSchema를 갖는다', async () => {
     const { tools } = await alice.listTools();
-    assert.deepEqual(tools.map(t => t.name), ['lore_guide', 'lore_catalog', 'lore_search', 'lore_read', 'lore_skill_get', 'lore_prompt_get', 'lore_propose']);
+    assert.deepEqual(tools.map(t => t.name), ['lore_guide', 'lore_catalog', 'lore_search', 'lore_read', 'lore_skill_get', 'lore_prompt_get', 'lore_propose', 'lore_issues', 'lore_issue_save']);
     for (const t of tools) {
       assert.ok(t.outputSchema, t.name);
-      assert.equal(t.annotations?.readOnlyHint, t.name !== 'lore_propose', t.name);
+      assert.equal(t.annotations?.readOnlyHint, !['lore_propose', 'lore_issue_save'].includes(t.name), t.name);
     }
     assert.equal(tools.at(-1)!.annotations?.destructiveHint, false);
   });

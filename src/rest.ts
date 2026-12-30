@@ -12,6 +12,8 @@ import { canReadGroups, isAdmin, loadDomains, effectiveReadGroups, ownsDomain } 
 import { disablePrincipal, issueToken, listTokens, revokeToken, upsertPrincipal } from './core/tokens.js';
 import { actorOf, audit } from './core/audit.js';
 import { proposeInputSchema, unitPatchSchema } from './core/schema.js';
+import { inbox, setInboxState } from './core/inbox.js';
+import * as work from './core/work.js';
 import { LoreError, UNIT_TYPES, type Principal } from './core/types.js';
 import type { Checks } from './core/proposals.js';
 
@@ -102,7 +104,7 @@ export function restApi(): Hono<Env> {
   /** 사람이 직접 고친 내용도 제안 → 검토 → 반영 흐름과 같은 이력·감사 로그를 거친다. 도메인 소유자면 바로 승인한다. */
   api.post('/units/:id/edit', async c => {
     const p = P(c);
-    const body = z.object({ unit: unitPatchSchema, reason: z.string().min(1), base_version: z.number().int(), sources: proposeInputSchema.shape.sources }).parse(await c.req.json());
+    const body = z.object({ unit: unitPatchSchema, reason: z.string().min(1), base_version: z.number().int(), sources: proposeInputSchema.shape.sources, issue: proposeInputSchema.shape.issue }).parse(await c.req.json());
     const cur = await getUnit(p, c.req.param('id'));
     if (!cur) throw new LoreError('not_found', '단위를 찾을 수 없다.', '');
     const domains = await loadDomains();
@@ -113,6 +115,7 @@ export function restApi(): Hono<Env> {
       unit: body.unit,
       reason: body.reason,
       base_version: body.base_version,
+      issue: body.issue,
       sources: body.sources?.length ? body.sources : cur.sources
     }, { ownerEdit });
     // 소유자가 고쳐도 검사에 걸린 것이 있으면(요약과 본문 불일치, 다른 단위와의 모순·중복, 민감정보, 스크립트 변경)
@@ -173,6 +176,7 @@ export function restApi(): Hono<Env> {
       after,
       related,
       outdated: isOutdated(pr),
+      issue: pr.issue_id ? await work.issueBrief(p, pr.issue_id) : null,
       can_review: pr.status === 'pending' && canReview(p, domains, pr),
       can_withdraw: pr.status === 'pending' && pr.proposed_by?.user === p.user && p.scopes.includes('propose')
     });
@@ -197,6 +201,53 @@ export function restApi(): Hono<Env> {
       .parse(await c.req.json());
     requireWrite(P(c));
     return c.json(await decide(P(c), c.req.param('id'), body));
+  });
+
+  // ── 작업 관리 ──
+  api.get('/projects', async c => c.json(await work.listProjects(P(c))));
+  api.post('/projects', async c => c.json(await work.createProject(P(c), work.projectCreateSchema.parse(await c.req.json()))));
+  api.patch('/projects/:key', async c =>
+    c.json(await work.updateProject(P(c), c.req.param('key'), work.projectCreateSchema.pick({ name: true, description: true }).partial().extend({ archived: z.boolean().optional() }).parse(await c.req.json())))
+  );
+  api.get('/projects/:key/members', async c => c.json(await work.projectMembers(P(c), c.req.param('key'))));
+  api.get('/projects/:key/labels', async c => c.json(await work.projectLabels(P(c), c.req.param('key'))));
+  api.get('/projects/:key/cycles', async c => c.json(await work.listCycles(P(c), c.req.param('key'))));
+  api.post('/projects/:key/cycles', async c => c.json(await work.saveCycle(P(c), { project: c.req.param('key') }, work.cycleSchema.parse(await c.req.json()))));
+  api.patch('/cycles/:id', async c => c.json(await work.saveCycle(P(c), { id: c.req.param('id') }, work.cycleSchema.parse(await c.req.json()))));
+  api.post('/cycles/:id/rollover', async c => {
+    const b = z.object({ to: z.string().nullable() }).parse(await c.req.json());
+    return c.json(await work.rolloverCycle(P(c), c.req.param('id'), b.to));
+  });
+
+  api.get('/issues', async c => {
+    const q = c.req.query();
+    const status = q.status ? z.array(z.enum(work.ISSUE_STATUSES)).parse(q.status.split(',')) : undefined;
+    const limit = q.limit ? z.coerce.number().int().min(1).parse(q.limit) : undefined;
+    return c.json(await work.listIssues(P(c), { project: q.project || undefined, status, assignee: q.assignee || undefined, cycle: q.cycle || undefined, label: q.label || undefined, priority: q.priority ? z.coerce.number().int().min(0).max(4).parse(q.priority) : undefined, unit: q.unit || undefined, q: q.q, limit }));
+  });
+  api.post('/issues', async c => c.json(await work.createIssue(P(c), work.issueCreateSchema.parse(await c.req.json()))));
+  api.get('/issues/:key', async c => c.json(await work.getIssue(P(c), c.req.param('key'))));
+  api.patch('/issues/:key', async c => c.json(await work.updateIssue(P(c), c.req.param('key'), work.issuePatchSchema.parse(await c.req.json()))));
+  api.post('/issues/:key/comments', async c => {
+    const b = z.object({ body: z.string().trim().min(1).max(10_000) }).parse(await c.req.json());
+    return c.json(await work.commentIssue(P(c), c.req.param('key'), b.body));
+  });
+
+  api.patch('/issues/:key/comments/:id', async c => {
+    const b = z.object({ body: z.string().trim().min(1).max(10_000) }).parse(await c.req.json());
+    return c.json(await work.changeComment(P(c), c.req.param('key'), c.req.param('id'), b.body));
+  });
+  api.delete('/issues/:key/comments/:id', async c => c.json(await work.changeComment(P(c), c.req.param('key'), c.req.param('id'), null)));
+
+  // 읽음 표시는 자기 화면 상태일 뿐이라 읽기 전용 토큰도 바꿀 수 있다
+  api.get('/inbox', async c => c.json(await inbox(P(c), z.enum(['inbox', 'snoozed', 'done']).parse(c.req.query('view') || 'inbox'))));
+  api.post('/inbox', async c => {
+    const b = z
+      .object({ items: z.array(z.string().min(1).max(200)).min(1).max(1000), action: z.enum(['read', 'unread', 'done', 'restore', 'snooze']), until: z.iso.datetime({ offset: true }).optional() })
+      .refine(x => x.action !== 'snooze' || !!x.until, 'snooze에는 until이 필요하다')
+      .parse(await c.req.json());
+    await setInboxState(P(c), b.items, b.action, b.until);
+    return c.json({ ok: true });
   });
 
   // ── 스킬과 프롬프트 ──

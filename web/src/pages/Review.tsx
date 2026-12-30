@@ -1,11 +1,12 @@
 // 검토 큐: 자동 검사 결과, 변경 전후 비교, 승인·수정 후 승인·반려. 새 지식 제안도 여기서 한다.
 import { useState, type ReactNode } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link as RouterLink, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Badge, Box, Button, Card, Checkbox, Code, Dialog, Flex, Grid, Heading, Link, ScrollArea, SegmentedControl, Select, Table, Text, TextArea, TextField } from '@radix-ui/themes';
 import { CheckIcon, Cross2Icon, Pencil1Icon, PlusIcon } from '@radix-ui/react-icons';
 import { api } from '../api';
 import { ACTION_LABEL, EmptyRow, ErrorBox, Field, Loadable, Muted, Notice, PageHeader, RLink, STATUS_LABEL, SectionTitle, StatusBadge, TYPE_LABEL, TypeBadge, actorText, fmtDate, useLoad } from '../ui';
 import { FieldDiff } from './UnitDetail';
+import { IssueKeyInput } from '../work';
 
 const RELATION_LABEL: Record<string, string> = { duplicate: '같은 대상', contradicts: '모순', related: '관련(모순 없음)', unrelated: '무관' };
 const STATUSES = ['pending', 'approved', 'auto_approved', 'rejected', 'withdrawn', 'all'];
@@ -21,7 +22,7 @@ export function ReviewQueue({ canPropose = true }: { canPropose?: boolean }) {
         description="에이전트와 사람이 낸 제안이 자동 검사를 거쳐 여기에 쌓인다. 도메인 소유자가 승인하면 새 버전이 된다."
         actions={
           canPropose && (
-          <Dialog.Root>
+          <Dialog.Root defaultOpen={sp.get('new') === '1'}>
             <Dialog.Trigger>
               <Button>
                 <PlusIcon /> 새 지식 제안
@@ -32,7 +33,7 @@ export function ReviewQueue({ canPropose = true }: { canPropose?: boolean }) {
               <Dialog.Description size="2" color="gray" mb="4">
                 하나의 주제만 담고, 다른 문서 없이 읽어도 이해되게 쓴다.
               </Dialog.Description>
-              <ProposeForm />
+              <ProposeForm issue={sp.get('issue') ?? ''} />
             </Dialog.Content>
           </Dialog.Root>
           )
@@ -72,7 +73,7 @@ export function ReviewQueue({ canPropose = true }: { canPropose?: boolean }) {
               {rows.map(r => (
                 <Table.Row key={r.id} align="center">
                   <Table.RowHeaderCell>
-                    <RLink to={`/review/${r.id}`}>{ACTION_LABEL[r.action]}</RLink>
+                    <Link asChild><RouterLink data-row to={`/review/${r.id}`}>{ACTION_LABEL[r.action]}</RouterLink></Link>
                   </Table.RowHeaderCell>
                   <Table.Cell>
                     <Text weight="medium">{r.target_title ?? r.unit?.title ?? ''}</Text>
@@ -246,6 +247,7 @@ export function ReviewDetail() {
                   {p.base_version && ` (v${p.base_version} 기준)`}
                 </>
               )}
+              {r.issue && <> · 이슈 <RLink to={`/issues/${r.issue.key}`}>{r.issue.key} {r.issue.title}</RLink></>}
             </Text>
 
             <Grid columns={{ initial: '1', md: '1fr 340px' }} gap="6" mt="5">
@@ -389,13 +391,13 @@ export function ReviewDetail() {
                           </Flex>
                         </Text>
                       )}
-                      <Button disabled={r.outdated || (needAck && !ack)} onClick={() => decide('approve')}>
+                      <Button data-key="approve" disabled={r.outdated || (needAck && !ack)} onClick={() => decide('approve')}>
                         <CheckIcon /> 승인{supersede.length > 0 && ` (${supersede.length}건 대체)`}
                       </Button>
                       <Button variant="soft" onClick={() => setEditing(e => !e)}>
                         <Pencil1Icon /> {editing ? '수정 닫기' : '수정 후 승인…'}
                       </Button>
-                      <Button variant="soft" color="red" onClick={() => decide('reject')}>
+                      <Button data-key="reject" variant="soft" color="red" onClick={() => decide('reject')}>
                         <Cross2Icon /> 반려
                       </Button>
                     </Flex>
@@ -463,10 +465,10 @@ export function ReviewDetail() {
   );
 }
 
-function ProposeForm() {
+function ProposeForm({ issue }: { issue: string }) {
   const nav = useNavigate();
   const domains = useLoad(() => api('/domains'), []);
-  const [f, setF] = useState({ type: 'fact', title: '', summary: '', body: '', domain: '', owner: '', tags: '', reason: '', srcTitle: '', srcUrl: '' });
+  const [f, setF] = useState({ type: 'fact', title: '', summary: '', body: '', domain: '', owner: '', tags: '', reason: '', issue, srcTitle: '', srcUrl: '' });
   const [err, setErr] = useState<Error | null>(null);
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF(x => ({ ...x, [k]: e.target.value }));
   return (
@@ -487,6 +489,7 @@ function ProposeForm() {
               action: 'create',
               unit: { type: f.type, title: f.title, summary: f.summary, body: f.body, domain: f.domain, owner: f.owner, tags: f.tags.split(',').map(s => s.trim()).filter(Boolean), sources },
               reason: f.reason,
+              issue: f.issue.trim() || undefined,
               sources
             }
           });
@@ -555,6 +558,9 @@ function ProposeForm() {
           </Grid>
           <Field label="제안 이유">
             <TextField.Root value={f.reason} onChange={set('reason')} required />
+          </Field>
+          <Field label="해결하는 이슈" hint="선택. 승인되면 이슈가 완료된다">
+            <IssueKeyInput value={f.issue} onChange={issue => setF(x => ({ ...x, issue }))} />
           </Field>
           {err && <ErrorBox error={err} />}
         </Flex>
